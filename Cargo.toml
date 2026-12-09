@@ -1,0 +1,46 @@
+[package]
+name = "passmanutil"
+version = "0.1.0"
+edition = "2024"
+description = "Offline password manager utility: import/export/merge, insights, generator, TOTP, secure shred"
+rust-version = "1.85"
+
+[dependencies]
+anyhow = "1.0.105"
+argon2 = "0.6.0"
+chacha20poly1305 = "0.11.0"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+csv = "1.4.0"
+data-encoding = "2.11.1"
+getrandom = "0.4.4"
+hmac = "0.13.0"
+rpassword = "7.5.5"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha1 = "0.11.0"
+sha2 = "0.11.3"
+thiserror = "2.0.21"
+time = { version = "0.3.55", features = ["formatting", "parsing", "macros"] }
+url = "2.5.9"
+zeroize = { version = "1.9.2", features = ["derive"] }
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+zxcvbn = "3.1.2"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[target."cfg(unix)".dependencies]
+libc = "0.2.191"
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.101.0", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_System_Diagnostics_Debug"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+overflow-checks = true
+strip = true
+
+[[bin]]
+name = "passmanutil"
+path = "src/main.rs"

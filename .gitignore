@@ -1,0 +1,5 @@
+/target
+/bin
+/passmanutil-src
+*.pmv
+*.pmv.bak
