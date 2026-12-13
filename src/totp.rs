@@ -20,17 +20,12 @@ pub struct TotpConfig {
 }
 
 fn decode_base32(s: &str) -> Result<Vec<u8>> {
-    let cleaned: String = s
-        .chars()
-        .filter(|c| !c.is_whitespace() && *c != '-' && *c != '=')
-        .map(|c| c.to_ascii_uppercase())
-        .collect();
+    let cleaned: String =
+        s.chars().filter(|c| !c.is_whitespace() && *c != '-' && *c != '=').map(|c| c.to_ascii_uppercase()).collect();
     if cleaned.is_empty() {
         bail!("empty TOTP secret");
     }
-    data_encoding::BASE32_NOPAD
-        .decode(cleaned.as_bytes())
-        .map_err(|_| anyhow!("TOTP secret is not valid base32"))
+    data_encoding::BASE32_NOPAD.decode(cleaned.as_bytes()).map_err(|_| anyhow!("TOTP secret is not valid base32"))
 }
 
 fn percent_decode(s: &str) -> String {

@@ -1,13 +1,14 @@
 # passmanutil
 
-An offline password manager utility written in Rust. It can:
+An offline password manager written in Rust, with a full **terminal user interface** (ratatui) and a scriptable command line. It can:
 
-- keep passwords in an **encrypted vault** (Argon2id + XChaCha20-Poly1305),
-- **import and export** Chrome, Edge, Brave, Firefox, 1Password, Bitwarden, Proton Pass, NordPass, Keeper and Apple Passwords files,
-- **merge** several exports and **de-duplicate** entries without losing information,
+- keep logins, secure notes, payment cards, identities, SSH keys and **passkeys** in an **encrypted vault** (Argon2id + XChaCha20-Poly1305),
+- **import, export and convert** between Chrome, Edge, Brave, Firefox, 1Password, Bitwarden, Proton Pass, NordPass, Keeper, Apple Passwords, LastPass, Dashlane and KeePassXC files, mapping each item type onto the target's own schema,
+- **merge** several exports and **de-duplicate** items (logins, notes, cards, identities, SSH keys, passkeys and custom fields) without losing information,
 - give **offline password insights**: strength, reuse, near-duplicates, breach checks and NIST guidance,
 - **securely shred** plaintext export files, after you confirm in a dialog box,
-- **generate** passwords, passphrases and PINs, and show **TOTP** two-factor codes.
+- **generate** passwords, passphrases and PINs, and show live **TOTP** two-factor codes,
+- copy secrets to the clipboard with **automatic clearing**, lock itself when idle, keep a **trash**, and re-ask the master password for sensitive items.
 
 It never opens a network connection.
 
@@ -15,7 +16,7 @@ It never opens a network connection.
 
 ## Building
 
-You need `git` and Rust ([rustup.rs](https://rustup.rs)). The scripts fetch the latest source, run the tests and build a release binary into `./bin`.
+You need `git` and Rust 1.88 or newer ([rustup.rs](https://rustup.rs); `rustup update` upgrades an older install). The scripts fetch the latest source, run the tests and build a release binary into `./bin`.
 
 **Linux / macOS**
 
@@ -48,6 +49,42 @@ Manual build: `cargo build --release --locked`; the binary is `target/release/pa
 ## Quick start
 
 ```bash
+passmanutil -v my.pmv          # open the terminal UI (creates the vault if it doesn't exist)
+```
+
+Without `-v` the UI opens `~/passmanutil.pmv` (you can type another path on the unlock screen).
+
+### Terminal UI
+
+```
+┌ Vault ───────────┐┌ All items (42) ─────────────┐┌ Details ─────────────────────┐
+│All items       42││▌★🔑 GitHub  alice           ││🔑 GitHub  Login  ★           │
+│Favorites        3││  🔑 Google  alice@gmail.com ⛁││Username       alice          │
+│Logins          30││  💳 Visa  •••• 1111         ││Password       ••••••••       │
+│Secure notes     5││  📝 Wifi                     ││2FA code       123 456  ▮▮▮ 17s│
+│…                 ││                             ││…                             │
+```
+
+| Keys | Action |
+|---|---|
+| `↑↓` `j k` `PgUp PgDn` `g G` | Move · `Tab` / `←→` switch between sidebar and list · `/` search · `J K` scroll details |
+| `n` / `e` / `d` / `f` | New item (login, note, card, identity, SSH key, other) / edit / move to trash (delete forever in Trash) / favorite |
+| `r` / `y` | Reveal secrets for 60 s / show password history |
+| `c` `u` `t` `o` | Copy password (card number, private key or note for other kinds) / username / current 2FA code / URL |
+| `Space` then `m` | Mark items, then merge them into the highlighted one |
+| `R` / `E` | Restore from trash / empty trash |
+| `i` / `x` | Import wizard with a dry-run preview (and optional shredding of the source) / export wizard |
+| `D` / `a` / `p` | Find & merge duplicates (with preview) / password health audit / generator |
+| `S` / `P` / `,` / `F` | Shred a file (type `SHRED` to confirm) / change master password / settings / format capability matrix |
+| `L` `Ctrl-L` / `q` / `?` | Lock / quit / help |
+
+In forms: `Tab`/`↑↓` move, `Ctrl-S` saves, `Ctrl-R` shows hidden values, `Ctrl-G` generates a password, `Esc` cancels. Custom fields are edited as `name: value` lines; a leading `*` makes a field hidden.
+
+Every change is saved immediately (the previous encrypted version is kept as `<vault>.bak`). If another program changed the vault file while it was open, the save is refused instead of overwriting it.
+
+### Command line
+
+```bash
 passmanutil init -v my.pmv                                    # create a vault
 passmanutil import ~/Downloads/Chrome\ Passwords.csv -v my.pmv --shred-source
 passmanutil import bitwarden_export.json -v my.pmv            # duplicates are merged
@@ -64,14 +101,18 @@ Set `PASSMANUTIL_VAULT=my.pmv` to skip `-v`. For scripting, `--password-stdin` r
 
 | Command | Purpose |
 |---|---|
+| *(none)*, `tui` | Open the terminal UI |
 | `init` | Create a new encrypted vault (refuses weak master passwords unless `--allow-weak`) |
 | `import FILE` | Import an export into the vault and merge duplicates (`--format`, `--policy`, `--loose`, `--dry-run`, `--shred-source`, `--create`) |
 | `export` | Write the vault in another manager's format (plaintext; asks first) |
 | `convert IN --to FMT -o OUT` | Convert between formats without a vault (`--dedupe` to merge duplicates too) |
 | `merge A B C… [-o OUT]` | Merge several exports into one file, or into the vault |
 | `dedupe` | Merge duplicate entries already in the vault |
-| `list [QUERY]`, `show QUERY [--reveal] [--history]` | Browse entries (passwords are hidden unless you pass `--reveal`) |
-| `add`, `set-password`, `remove` | Edit entries (`--generate N` for a random password; the old password goes to history) |
+| `list [QUERY]`, `show QUERY [--reveal] [--history]` | Browse items (`--kind card`, `--trash`); secrets are hidden unless you pass `--reveal` |
+| `add`, `set-password` | Add a login or note (`--kind note`), change a password (`--generate N`; the old password goes to history) |
+| `remove`, `restore`, `empty-trash` | Move to the trash (`--permanent` to delete), restore, purge (`--expired` uses the retention setting) |
+| `copy QUERY [--field password\|username\|totp\|url]` | Copy to the clipboard; secrets are cleared after the configured time (any key clears at once) |
+| `settings` | Show or change auto-lock, clipboard clearing, password age, generator length and trash retention |
 | `audit` | Offline password insights (`--hibp FILE`, `--blocklist FILE`, `--json`, `--all`, `--input FILE` to audit an export without a vault) |
 | `check` | Check one password, typed at a prompt that doesn't echo it |
 | `generate` | Passwords (`-l 24`, `--no-symbols`, `--no-ambiguous`), passphrases (`--words 6 --capitalize --number`), PINs (`--pin 6`) |
@@ -79,7 +120,7 @@ Set `PASSMANUTIL_VAULT=my.pmv` to skip `-v`. For scripting, `--password-stdin` r
 | `shred FILES…` | Securely delete files after you confirm in a dialog box (`--passes N`, `--no-gui`) |
 | `passwd` | Change the master password and optionally the Argon2 cost (`--kdf-memory-mib`, `--kdf-iterations`) |
 | `info`, `verify`, `backup -o FILE` | Vault statistics, integrity check, encrypted backup copy |
-| `formats` | List the supported formats |
+| `formats [--matrix]` | List the supported formats and what each can hold |
 
 ---
 
@@ -95,11 +136,32 @@ Set `PASSMANUTIL_VAULT=my.pmv` to skip `-v`. For scripting, `--password-stdin` r
 | `protonpass-csv` | ✓ | ✓ | Proton Pass → Settings → Export → CSV |
 | `nordpass-csv` | ✓ | ✓ | NordPass → Settings → Export items |
 | `keeper-csv` / `keeper-json` | ✓ | ✓ | Keeper → Settings → Export. The CSV has no header row, so pass `--format keeper-csv` |
+| `protonpass-json` | ✓ | ✓ | Proton Pass → Settings → Export → JSON (unencrypted `.json` or the `.zip`) — cards, identities, passkeys, custom fields |
 | `apple-csv` | ✓ | ✓ | Passwords app / Safari → File → Export All Passwords (macOS), or iCloud Keychain |
+| `lastpass-csv` | ✓ | ✓ | LastPass → Advanced options → Export. Card and address secure notes become cards and identities |
+| `dashlane-csv` | ✓ | ✓ | Dashlane → Settings → Export → CSV (credentials file) |
+| `keepassxc-csv` | ✓ | ✓ | KeePassXC → Database → Export → CSV |
 | `generic-csv` | ✓ | ✓ | Any CSV whose columns are recognisable (`title`, `url`, `username`, `password`, …) |
 | `native-json` | ✓ | ✓ | This tool's own lossless plaintext format |
 
 The format is **auto-detected** from the header row or JSON structure. Pass `--format` to override.
+
+### Converting schemas between managers
+
+Each item type is mapped to the target's native structure when it has one: Bitwarden `card` / `identity` / `sshKey` / `fido2Credentials`, Proton Pass `creditCard` / `identity` / `passkeys` / `extraFields`, 1Password categories and field ids, Keeper `$paymentCard` fields, NordPass card and address columns, LastPass `NoteType:` notes, and so on. `passmanutil formats --matrix` (or `F` in the UI) shows what each format can hold:
+
+```
+format           import  export  note    cards   ident   ssh     passkey totp    fields  urls+   history folder  tags
+chrome           ✓       ✓       ·       ·       ·       ·       ·       ·       ·       ·       ·       ·       ·
+bitwarden-json   ✓       ✓       ✓       ✓       ✓       ✓       ✓       ✓       ✓       ✓       ✓       ✓       ·
+protonpass-json  ✓       ✓       ✓       ✓       ✓       ·       ✓       ✓       ✓       ✓       ·       ✓       ·
+1password-1pux   ✓       ·       ✓       ✓       ✓       ✓       ✓       ✓       ✓       ✓       ✓       ✓       ✓
+…
+```
+
+When the target can't hold something, it is folded into the item's notes as readable text (unless `--no-fold`). Items the target can't represent at all (for example a secure note in Chrome's CSV) are skipped and listed in the export report.
+
+**Passkeys.** A passkey's private key is only written to a format that stores keys in the same encoding (Bitwarden JSON ⇄ Bitwarden JSON, Proton Pass ⇄ Proton Pass, native JSON). For any other target the passkey's metadata (site, user, credential id) is kept in the notes and you get a warning: you'll need to register a new passkey on that site. Private keys are never folded into notes.
 
 **Nothing is silently dropped on import.** Columns that aren't recognised are kept as custom fields. Values that look secret (PIN, CVV, card number…) are marked hidden.
 
@@ -111,18 +173,29 @@ The format is **auto-detected** from the header row or JSON structure. Pass `--f
 
 ## Merging and de-duplication
 
-Two entries are treated as the **same account** when they have the same type, host and username/e-mail (case-insensitive). `www.` and trailing slashes are ignored. With `--loose`, subdomains of the same site are matched too (`accounts.google.com` and `mail.google.com`). Entries without a URL are matched by title. Secure notes are only merged when one note's text contains the other's.
+Two items are treated as the **same thing** when:
+
+| Item | Matched on |
+|---|---|
+| Login | host and username/e-mail (case-insensitive; `www.` and trailing slashes ignored). Passkey-only logins use the passkey's site. With `--loose`, subdomains of one site match (`accounts.google.com` = `mail.google.com`). Without a URL: title + username |
+| Secure note | title |
+| Card | card number (digits only) |
+| Identity | full name + e-mail |
+| SSH key | fingerprint, or public key |
+
+Items in the trash are never merge targets. In the UI you can also mark any items with `Space` and merge them by hand with `m`.
 
 When entries are merged:
 
-- URLs, tags, custom fields, sources and password history are **combined** (union).
-- Different notes are **concatenated**, unless one already contains the other.
-- Other differing values (title, e-mail, folder, TOTP secret) are kept as `Alternate …` custom fields.
+- URLs, tags, custom fields, **passkeys**, sources and password history are **combined** (union). Passkeys with the same credential id are combined attribute by attribute; a second encoding of the same private key is kept too.
+- Different notes are **concatenated** under a `--- merged from <source> ---` marker, unless one already contains the other. For secure notes whose texts conflict, `newest` puts the newer text first; `keep-both` keeps both notes.
+- Card, identity and SSH-key attributes are merged **field by field**: empty values are filled in, differing values are kept as `Alternate …` fields (hidden for secrets like card numbers, CVV, SSN or private keys).
+- Other differing values (title, e-mail, folder, TOTP secret) are kept as `Alternate …` custom fields. Favorite and re-prompt flags are combined.
 - A **different password is never thrown away.** It's handled by `--policy`:
   - `newest` (default): the most recently changed password becomes current, using the exports' modification timestamps. The other password moves to password history.
   - `existing`: the password already in the vault stays current. The incoming one goes to history.
   - `keep-both`: no merge. Both entries are kept and tagged `possible-duplicate`.
-- Every merge with a password conflict is tagged `merge-conflict` so you can review it: `passmanutil list merge-conflict`.
+- Every merge with a password or note conflict is tagged `merge-conflict` so you can review it: `passmanutil list merge-conflict`, or the **Needs review** view in the UI.
 
 Use `--dry-run` to preview. Each save also keeps the previous encrypted vault as `<vault>.bak`.
 
@@ -152,7 +225,11 @@ The report ends with a 0–100 **health score**: 100 minus the average severity-
 | Writes | Atomic: temp file → fsync → rename → fsync of the directory. A crash leaves the old or the new file, never a half-written one. Every save is test-decrypted before it replaces the old vault. Files are created owner-only (0600 on Unix). Symlinks are refused |
 | Memory | Secrets are zeroized on drop (`zeroize`). Core dumps are disabled. On Linux the process is marked non-dumpable, which also blocks same-user ptrace and `/proc/<pid>/mem` |
 | Randomness | Everything comes from the OS CSPRNG (`getrandom`). Selection uses rejection sampling, so there is no modulo bias |
-| Plaintext | Passwords are never printed unless you pass `--reveal`. Plaintext exports need confirmation (or `--yes`), refuse to overwrite without `--force`, and remind you to shred. `audit --json` never includes passwords |
+| Session | The vault key is derived once per session and kept only in memory (zeroized on drop); every save uses a fresh nonce. The UI **auto-locks** after an idle time (default 5 min), dropping the decrypted vault and key. Wrong master passwords add an increasing delay, and the UI locks after 5 failed re-prompts |
+| Clipboard | Copied secrets carry the platform's "don't record" hints (Windows: excluded from clipboard history, cloud sync and monitoring; macOS: concealed type; Linux: KDE password-manager hint), and are cleared after 20 s by default, but only if the clipboard still holds the value that was copied |
+| Sensitive items | Items marked *re-ask master password* need the master password again before their secrets are shown, copied or edited. Revealed secrets hide again after 60 s |
+| Concurrency | Saves are refused if the vault file was changed by another program since it was opened, instead of silently overwriting those changes |
+| Plaintext | Passwords are never printed unless you pass `--reveal`. Plaintext exports need confirmation (`--yes` on the CLI, typing `EXPORT` in the UI), refuse to overwrite without `--force`, and remind you to shred. `audit --json` never includes passwords |
 | Errors | All failures produce a clear message and a non-zero exit code. There are no panics on bad input. A wrong password and a corrupted vault give the same error, so the error reveals nothing about which happened |
 
 **Secure shredding.** `shred` refuses symlinks, directories and devices, and warns about hard links. It overwrites the file *N* times (random data, then zeros last, with an fsync after each pass), truncates it, renames it to random names and deletes it. Before anything happens you confirm in a **native dialog box**:
@@ -161,7 +238,7 @@ The report ends with a 0–100 **health score**: 100 minus the average severity-
 - macOS: AppleScript
 - Linux: `zenity` / `kdialog`
 
-If no dialog is available, you type `SHRED` in the terminal instead. With neither a dialog nor a terminal it does nothing. Arguments are passed directly to the dialog program, never through a shell, so file names can't inject commands.
+If no dialog is available, you type `SHRED` in the terminal instead. In the terminal UI the confirmation is a modal dialog where you type `SHRED`. The UI refuses to shred the open vault, and after a master-password change it offers to shred the `.bak` that still opens with the old password. With neither a dialog nor a terminal it does nothing. Arguments are passed directly to the dialog program, never through a shell, so file names can't inject commands.
 
 As NIST SP 800-88 explains, overwriting is reliable on spinning disks but **not on SSDs/flash, copy-on-write filesystems (APFS, btrfs, ZFS), snapshots or synced/backed-up folders**. Use full-disk encryption (BitLocker, FileVault, LUKS), and keep plaintext exports on disk for as short a time as possible.
 
@@ -174,6 +251,8 @@ cargo test            # unit tests + end-to-end CLI test
 cargo clippy --all-targets
 ```
 
-Module overview: `crypto` (vault container), `storage` (safe I/O), `formats/*` (importers and exporters), `merge`, `insights`, `generator`, `totp`, `shred`, `confirm` (dialogs), `main` (CLI).
+Module overview: `model` (item types), `crypto` (vault container and session key), `vaultfile` (open/save with conflict detection), `storage` (safe I/O), `formats/*` (importers, exporters and the capability matrix), `merge`, `insights`, `generator`, `totp`, `clipboard`, `shred`, `confirm` (dialogs), `tui/*` (terminal UI: `app` state, `view` drawing, `form`, `editor`), `main` (CLI).
+
+The UI is tested headlessly: `tui::tests` drives the app with key events and renders it into ratatui's `TestBackend`.
 
 References: Wheeler 2016 (USENIX Security, zxcvbn) · NIST SP 800-63B-4 · NIST SP 800-88 Rev. 1 · RFC 9106 (Argon2) · OWASP Password Storage Cheat Sheet · RFC 4226 / RFC 6238 (HOTP/TOTP) · EFF Large Wordlist for passphrases · Have I Been Pwned Pwned Passwords.

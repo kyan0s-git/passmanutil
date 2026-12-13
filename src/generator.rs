@@ -15,10 +15,7 @@ const AMBIGUOUS: &str = "Il1O0o|`'\"";
 static WORDLIST_RAW: &str = include_str!("../assets/eff_large_wordlist.txt");
 
 pub fn wordlist() -> Vec<&'static str> {
-    WORDLIST_RAW
-        .lines()
-        .filter_map(|l| l.split_whitespace().nth(1))
-        .collect()
+    WORDLIST_RAW.lines().filter_map(|l| l.split_whitespace().nth(1)).collect()
 }
 
 #[derive(Debug, Clone)]
@@ -43,9 +40,8 @@ pub fn password(spec: &PasswordSpec) -> Result<(String, f64)> {
     if spec.length < 4 || spec.length > 1024 {
         bail!("length must be between 4 and 1024");
     }
-    let filt = |s: &str| -> Vec<char> {
-        s.chars().filter(|c| !(spec.avoid_ambiguous && AMBIGUOUS.contains(*c))).collect()
-    };
+    let filt =
+        |s: &str| -> Vec<char> { s.chars().filter(|c| !(spec.avoid_ambiguous && AMBIGUOUS.contains(*c))).collect() };
     let mut classes: Vec<Vec<char>> = Vec::new();
     if spec.lower {
         classes.push(filt(LOWER));
@@ -154,7 +150,10 @@ mod tests {
         }
         let (p, _) = password(&PasswordSpec { avoid_ambiguous: true, length: 200, ..Default::default() }).unwrap();
         assert!(!p.chars().any(|c| AMBIGUOUS.contains(c)));
-        assert!(password(&PasswordSpec { lower: false, upper: false, digits: false, symbols: false, ..Default::default() }).is_err());
+        assert!(
+            password(&PasswordSpec { lower: false, upper: false, digits: false, symbols: false, ..Default::default() })
+                .is_err()
+        );
     }
 
     #[test]

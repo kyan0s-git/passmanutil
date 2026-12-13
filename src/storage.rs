@@ -18,12 +18,7 @@ pub fn read_file_limited(path: &Path) -> Result<Vec<u8>> {
         bail!("{} is not a regular file", path.display());
     }
     if meta.len() > MAX_INPUT_BYTES {
-        bail!(
-            "{} is {} bytes, larger than the {} byte safety limit",
-            path.display(),
-            meta.len(),
-            MAX_INPUT_BYTES
-        );
+        bail!("{} is {} bytes, larger than the {} byte safety limit", path.display(), meta.len(), MAX_INPUT_BYTES);
     }
     let mut f = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
     let mut buf = Vec::with_capacity(meta.len() as usize);
@@ -44,7 +39,7 @@ pub fn decode_text(bytes: &[u8]) -> Result<String> {
         return String::from_utf8(rest.to_vec()).context("file is not valid UTF-8");
     }
     let utf16 = |le: bool, b: &[u8]| -> Result<String> {
-        if b.len() % 2 != 0 {
+        if !b.len().is_multiple_of(2) {
             bail!("invalid UTF-16 data");
         }
         let units: Vec<u16> = b
@@ -59,8 +54,7 @@ pub fn decode_text(bytes: &[u8]) -> Result<String> {
     if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
         return utf16(false, rest);
     }
-    String::from_utf8(bytes.to_vec())
-        .context("file is not valid UTF-8 (re-save it as UTF-8 and try again)")
+    String::from_utf8(bytes.to_vec()).context("file is not valid UTF-8 (re-save it as UTF-8 and try again)")
 }
 
 fn temp_path_for(path: &Path) -> PathBuf {
@@ -109,8 +103,8 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     }
     let tmp = temp_path_for(path);
     let result = (|| -> Result<()> {
-        let mut f = open_new_private(&tmp)
-            .with_context(|| format!("cannot create temporary file {}", tmp.display()))?;
+        let mut f =
+            open_new_private(&tmp).with_context(|| format!("cannot create temporary file {}", tmp.display()))?;
         f.write_all(data).context("write failed")?;
         f.sync_all().context("fsync failed")?;
         drop(f);

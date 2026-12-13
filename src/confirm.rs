@@ -120,7 +120,11 @@ mod platform {
         cmd.arg(title).arg(message).arg(yes);
         match cmd.stdin(Stdio::null()).stderr(Stdio::null()).output() {
             Ok(o) if o.status.success() => {
-                if String::from_utf8_lossy(&o.stdout).trim() == yes { Answer::Yes } else { Answer::No }
+                if String::from_utf8_lossy(&o.stdout).trim() == yes {
+                    Answer::Yes
+                } else {
+                    Answer::No
+                }
             }
             Ok(_) => Answer::No, // Cancel exits non-zero
             Err(_) => Answer::Unavailable,
@@ -147,7 +151,8 @@ mod platform {
             return Answer::Unavailable;
         }
         // zenity: exit 0 = OK, 1 = Cancel/closed, -1/5 = error/timeout.
-        let z = run(Command::new("zenity").args(["--question", "--no-markup", "--icon-name=dialog-warning", "--default-cancel"])
+        let z = run(Command::new("zenity")
+            .args(["--question", "--no-markup", "--icon-name=dialog-warning", "--default-cancel"])
             .arg(format!("--title={title}"))
             .arg(format!("--text={message}"))
             .arg(format!("--ok-label={yes}"))
@@ -158,8 +163,13 @@ mod platform {
             _ => {}
         }
         // kdialog: 0 = Continue, 2 = Cancel.
-        let k = run(Command::new("kdialog").arg("--title").arg(title).arg("--warningcontinuecancel").arg(message)
-            .arg("--continue-label").arg(yes));
+        let k = run(Command::new("kdialog")
+            .arg("--title")
+            .arg(title)
+            .arg("--warningcontinuecancel")
+            .arg(message)
+            .arg("--continue-label")
+            .arg(yes));
         match k {
             Some(0) => Answer::Yes,
             Some(_) => Answer::No,

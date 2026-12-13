@@ -9,7 +9,7 @@
 use anyhow::{Context, Result};
 use serde_json::{Map, Value, json};
 
-use super::{ExportOptions, Imported, notes_with_extras, supports};
+use super::{ExportOptions, Imported, capabilities, notes_with_extras};
 use crate::model::{Entry, EntryKind, Field};
 
 fn is_totp_key(k: &str) -> bool {
@@ -116,6 +116,33 @@ pub fn import_json(text: &str) -> Result<Imported> {
         }
         if let Some(cf) = r.get("custom_fields").and_then(|v| v.as_object()) {
             for (k, v) in cf {
+                // Typed Keeper card fields.
+                if k.starts_with("$paymentCard")
+                    && let Some(o) = v.as_object()
+                {
+                    let g = |n: &str| o.get(n).and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let (m, y) = super::csvfmt::parse_expiry(&g("cardExpirationDate"));
+                    let c = e.card_mut();
+                    c.number = g("cardNumber");
+                    c.code = g("cardSecurityCode");
+                    c.exp_month = m;
+                    c.exp_year = y;
+                    e.kind = EntryKind::Card;
+                    continue;
+                }
+                if k.starts_with("$pinCode")
+                    && e.kind == EntryKind::Card
+                    && let Some(p) = v.as_str()
+                {
+                    e.card_mut().pin = p.to_string();
+                    continue;
+                }
+                if (k.starts_with("$text:cardholderName") || k == "$name:cardholderName")
+                    && let Some(p) = v.as_str()
+                {
+                    e.card_mut().holder = p.to_string();
+                    continue;
+                }
                 let val = v.as_str().map(|x| x.to_string()).unwrap_or_else(|| v.to_string());
                 if val.is_empty() {
                     continue;
@@ -135,7 +162,7 @@ pub fn import_json(text: &str) -> Result<Imported> {
 }
 
 pub fn export_csv(entries: &[Entry], o: ExportOptions) -> Result<Vec<u8>> {
-    let sup = supports(super::Format::KeeperCsv);
+    let sup = capabilities(super::Format::KeeperCsv);
     let mut w = csv::WriterBuilder::new().flexible(true).from_writer(Vec::new());
     for e in entries {
         let mut row = vec![
@@ -144,7 +171,7 @@ pub fn export_csv(entries: &[Entry], o: ExportOptions) -> Result<Vec<u8>> {
             e.login_name().to_string(),
             e.password.clone(),
             e.primary_url().unwrap_or("").to_string(),
-            notes_with_extras(e, sup, o),
+            notes_with_extras(e, &sup, o),
             String::new(),
         ];
         if !e.totp.is_empty() {
@@ -162,11 +189,23 @@ pub fn export_csv(entries: &[Entry], o: ExportOptions) -> Result<Vec<u8>> {
 }
 
 pub fn export_json(entries: &[Entry], o: ExportOptions) -> Result<Vec<u8>> {
-    let sup = supports(super::Format::KeeperJson);
+    let sup = capabilities(super::Format::KeeperJson);
     let records: Vec<Value> = entries
         .iter()
         .map(|e| {
             let mut cf = Map::new();
+            if let (EntryKind::Card, Some(c)) = (e.kind, &e.card) {
+                cf.insert(
+                    "$paymentCard".into(),
+                    json!({"cardNumber": c.number, "cardExpirationDate": format!("{}/{}", c.exp_month, c.exp_year), "cardSecurityCode": c.code}),
+                );
+                if !c.holder.is_empty() {
+                    cf.insert("$text:cardholderName".into(), json!(c.holder));
+                }
+                if !c.pin.is_empty() {
+                    cf.insert("$pinCode".into(), json!(c.pin));
+                }
+            }
             if !e.totp.is_empty() {
                 cf.insert("$oneTimeCode".into(), json!(crate::totp::to_otpauth_uri(&e.totp, &e.label(), e.login_name())));
             }
@@ -181,11 +220,17 @@ pub fn export_json(entries: &[Entry], o: ExportOptions) -> Result<Vec<u8>> {
             }
             let mut m = Map::new();
             m.insert("title".into(), json!(e.label()));
-            m.insert("$type".into(), json!(if e.kind == EntryKind::Note && e.password.is_empty() { "encryptedNotes" } else { "login" }));
+            let ty = match e.kind {
+                EntryKind::Card => "bankCard",
+                EntryKind::Note if e.password.is_empty() => "encryptedNotes",
+                _ if e.password.is_empty() && e.urls.is_empty() && e.kind != EntryKind::Login => "encryptedNotes",
+                _ => "login",
+            };
+            m.insert("$type".into(), json!(ty));
             m.insert("login".into(), json!(e.login_name()));
             m.insert("password".into(), json!(e.password));
             m.insert("login_url".into(), json!(e.primary_url().unwrap_or("")));
-            m.insert("notes".into(), json!(notes_with_extras(e, sup, o)));
+            m.insert("notes".into(), json!(notes_with_extras(e, &sup, o)));
             m.insert("custom_fields".into(), Value::Object(cf));
             if !e.folder.is_empty() {
                 m.insert("folders".into(), json!([{"folder": e.folder}]));
@@ -213,6 +258,25 @@ mod tests {
         assert_eq!(back.entries[0].password, "pw1");
         assert_eq!(back.entries[0].field("Security Q"), Some("blue"));
         assert_eq!(back.entries[0].totp, e.totp);
+    }
+
+    #[test]
+    fn card_roundtrip() {
+        let mut e = Entry::new_kind(EntryKind::Card);
+        e.title = "Visa".into();
+        {
+            let c = e.card_mut();
+            c.number = "4111111111111111".into();
+            c.code = "123".into();
+            c.exp_month = "12".into();
+            c.exp_year = "2029".into();
+            c.holder = "Ada".into();
+            c.pin = "9999".into();
+        }
+        let data = export_json(&[e.clone()], ExportOptions::default()).unwrap();
+        let back = import_json(std::str::from_utf8(&data).unwrap()).unwrap();
+        assert_eq!(back.entries[0].kind, EntryKind::Card);
+        assert_eq!(back.entries[0].card, e.card);
     }
 
     #[test]

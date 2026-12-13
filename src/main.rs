@@ -6,31 +6,33 @@ use std::io::{BufRead, IsTerminal};
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
+use passmanutil::clipboard::SecureClipboard;
 use passmanutil::confirm;
 use passmanutil::crypto::KdfParams;
 use passmanutil::formats::{self, ExportOptions, Format};
 use passmanutil::generator;
 use passmanutil::insights::{self, InsightOptions, Severity};
 use passmanutil::merge::{self, ConflictPolicy, MergeOptions};
-use passmanutil::model::{Entry, Vault};
+use passmanutil::model::{ALL_KINDS, Entry, EntryKind};
 use passmanutil::shred;
 use passmanutil::storage;
 use passmanutil::totp;
+use passmanutil::tui;
 use passmanutil::util::{self, sanitize_for_terminal as clean};
-use passmanutil::vaultfile;
+use passmanutil::vaultfile::VaultSession;
 
 #[derive(Parser)]
 #[command(
     name = "passmanutil",
     version,
-    about = "Offline password manager utility: encrypted vault, import/export between password managers, lossless merge & de-duplication, password insights, generator, TOTP and secure shredding.",
-    after_help = "Examples:\n  passmanutil init -v my.pmv\n  passmanutil import chrome_passwords.csv -v my.pmv --shred-source\n  passmanutil audit -v my.pmv --hibp pwned-passwords-sha1-ordered-by-hash-v8.txt\n  passmanutil export -v my.pmv --format bitwarden-json --out bw.json\n  passmanutil generate --words 6\n  passmanutil shred old_export.csv"
+    about = "Offline password manager: encrypted vault with a terminal UI, import/export/conversion between password managers (logins, notes, cards, identities, SSH keys, passkeys), lossless merge & de-duplication, password insights, generator, TOTP and secure shredding.",
+    after_help = "Run without a subcommand to open the interactive terminal UI.\n\nExamples:\n  passmanutil -v my.pmv                      (terminal UI)\n  passmanutil init -v my.pmv\n  passmanutil import chrome_passwords.csv -v my.pmv --shred-source\n  passmanutil audit -v my.pmv --hibp pwned-passwords-sha1-ordered-by-hash-v8.txt\n  passmanutil export -v my.pmv --format bitwarden-json --out bw.json\n  passmanutil generate --words 6\n  passmanutil shred old_export.csv"
 )]
 struct Cli {
     #[command(flatten)]
     global: Global,
     #[command(subcommand)]
-    cmd: Cmd,
+    cmd: Option<Cmd>,
 }
 
 #[derive(Args)]
@@ -72,6 +74,9 @@ struct ExportArgs {
     /// Also fold old passwords (history) into notes for formats without history.
     #[arg(long)]
     include_history: bool,
+    /// Also export items that are in the trash.
+    #[arg(long)]
+    include_trash: bool,
     /// Overwrite the output file if it exists.
     #[arg(long)]
     force: bool,
@@ -82,12 +87,18 @@ struct ExportArgs {
 
 impl ExportArgs {
     fn options(&self) -> ExportOptions {
-        ExportOptions { fold_extras: !self.no_fold, include_history: self.include_history }
+        ExportOptions {
+            fold_extras: !self.no_fold,
+            include_history: self.include_history,
+            include_trash: self.include_trash,
+        }
     }
 }
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Open the interactive terminal UI (the default without a subcommand).
+    Tui,
     /// Create a new, empty encrypted vault.
     Init {
         /// Allow a master password that zxcvbn rates as weak (not recommended).
@@ -171,10 +182,16 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
-    /// List entries (passwords are never shown here).
+    /// List items (secrets are never shown here).
     List {
         /// Optional search text (title, URL, username, folder, tag, id prefix).
         query: Option<String>,
+        /// Only items of this kind (login, note, card, identity, sshkey, other).
+        #[arg(long)]
+        kind: Option<String>,
+        /// List the trash instead.
+        #[arg(long)]
+        trash: bool,
     },
     /// Show one entry.
     Show {
@@ -187,10 +204,13 @@ enum Cmd {
         #[arg(long)]
         history: bool,
     },
-    /// Add a new login to the vault.
+    /// Add a new login (or secure note with --kind note) to the vault.
     Add {
         #[arg(long)]
         title: String,
+        /// login or note (use the terminal UI for cards, identities and SSH keys).
+        #[arg(long, default_value = "login")]
+        kind: String,
         #[arg(long)]
         url: Option<String>,
         #[arg(long)]
@@ -212,11 +232,53 @@ enum Cmd {
         #[arg(long)]
         generate: Option<usize>,
     },
-    /// Remove an entry from the vault.
+    /// Move an item to the trash (or delete it permanently with --permanent).
     Remove {
         query: String,
+        /// Delete permanently instead of moving to the trash.
+        #[arg(long)]
+        permanent: bool,
         #[arg(long)]
         yes: bool,
+    },
+    /// Restore an item from the trash.
+    Restore { query: String },
+    /// Permanently delete items in the trash.
+    EmptyTrash {
+        /// Only items older than the retention period in the settings.
+        #[arg(long)]
+        expired: bool,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Copy a secret to the clipboard and clear it after a timeout.
+    Copy {
+        query: String,
+        /// What to copy: password (default; card number / private key / note
+        /// for other kinds), username, totp, url.
+        #[arg(long, default_value = "password")]
+        field: String,
+        /// Seconds before the clipboard is cleared (default: vault setting).
+        #[arg(long)]
+        clear_after: Option<u64>,
+    },
+    /// Show or change vault settings.
+    Settings {
+        /// Lock the terminal UI after this many idle seconds (0 = never).
+        #[arg(long)]
+        auto_lock: Option<u64>,
+        /// Clear copied secrets after this many seconds (0 = never).
+        #[arg(long)]
+        clipboard_clear: Option<u64>,
+        /// Report passwords older than this many days (0 = off).
+        #[arg(long)]
+        max_password_age: Option<u32>,
+        /// Default generated password length.
+        #[arg(long)]
+        generator_length: Option<usize>,
+        /// Delete trashed items after this many days (0 = keep).
+        #[arg(long)]
+        trash_retention: Option<u32>,
     },
     /// Password health report: strength, reuse, similarity, breaches, hygiene.
     Audit {
@@ -232,9 +294,9 @@ enum Cmd {
         /// Plain-text blocklist file (one password per line).
         #[arg(long)]
         blocklist: Option<PathBuf>,
-        /// Flag passwords older than this many days (informational, 0 = off).
-        #[arg(long, default_value_t = 365)]
-        max_age_days: u32,
+        /// Flag passwords older than this many days (0 = off; default: vault setting or 365).
+        #[arg(long)]
+        max_age_days: Option<u32>,
         /// Show every entry, not only those with issues.
         #[arg(long)]
         all: bool,
@@ -322,7 +384,11 @@ enum Cmd {
         force: bool,
     },
     /// List supported import/export formats.
-    Formats,
+    Formats {
+        /// Show what each format can hold (cards, identities, passkeys, ...).
+        #[arg(long)]
+        matrix: bool,
+    },
 }
 
 fn main() {
@@ -341,6 +407,15 @@ fn main() {
 
 fn vault_path(g: &Global) -> Result<PathBuf> {
     g.vault.clone().context("no vault given: pass --vault <file> or set PASSMANUTIL_VAULT")
+}
+
+/// Vault used by the terminal UI when none is given.
+fn default_vault() -> PathBuf {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    match home {
+        Some(h) => PathBuf::from(h).join("passmanutil.pmv"),
+        None => PathBuf::from("passmanutil.pmv"),
+    }
 }
 
 fn read_secret(prompt: &str, g: &Global) -> Result<Zeroizing<String>> {
@@ -386,28 +461,13 @@ fn new_master_password(g: &Global, allow_weak: bool) -> Result<Zeroizing<String>
     Ok(pw)
 }
 
-struct Session {
-    path: PathBuf,
-    vault: Vault,
-    password: Zeroizing<String>,
-    params: KdfParams,
-}
-
-impl Session {
-    fn open(g: &Global) -> Result<Session> {
-        let path = vault_path(g)?;
-        if !path.exists() {
-            bail!("vault {} does not exist (create it with `passmanutil init -v {}`)", path.display(), path.display());
-        }
-        let password = read_secret("Master password: ", g)?;
-        let (vault, params) = vaultfile::load(&path, &password)?;
-        Ok(Session { path, vault, password, params })
+fn open_session(g: &Global) -> Result<VaultSession> {
+    let path = vault_path(g)?;
+    if !path.exists() {
+        bail!("vault {} does not exist (create it with `passmanutil init -v {}`)", path.display(), path.display());
     }
-
-    fn save(&mut self) -> Result<()> {
-        self.vault.touch();
-        vaultfile::save(&self.path, &self.vault, &self.password, &self.params)
-    }
+    let password = read_secret("Master password: ", g)?;
+    VaultSession::open(&path, &password)
 }
 
 fn matches(e: &Entry, q: &str) -> bool {
@@ -421,18 +481,19 @@ fn matches(e: &Entry, q: &str) -> bool {
         || e.tags.iter().any(|t| t.to_lowercase() == q)
 }
 
-fn find_one(v: &Vault, q: &str) -> Result<usize> {
-    if let Some(i) = v.find_by_id(q) {
+fn find_one(entries: &[Entry], q: &str, trash: bool) -> Result<usize> {
+    if let Some(i) = entries.iter().position(|e| e.id == q) {
         return Ok(i);
     }
-    let hits: Vec<usize> = v.entries.iter().enumerate().filter(|(_, e)| matches(e, q)).map(|(i, _)| i).collect();
+    let hits: Vec<usize> =
+        entries.iter().enumerate().filter(|(_, e)| e.is_trashed() == trash && matches(e, q)).map(|(i, _)| i).collect();
     match hits.len() {
         0 => bail!("no entry matches '{q}'"),
         1 => Ok(hits[0]),
         n => {
             eprintln!("{n} entries match '{}':", clean(q));
             for &i in hits.iter().take(20) {
-                print_row(&v.entries[i]);
+                print_row(&entries[i]);
             }
             bail!("be more specific, or use the id shown in the first column")
         }
@@ -441,8 +502,9 @@ fn find_one(v: &Vault, q: &str) -> Result<usize> {
 
 fn print_row(e: &Entry) {
     println!(
-        "{}  {:<28}  {:<28}  {}",
+        "{}  {:<8}  {:<28}  {:<28}  {}",
         &e.id[..e.id.len().min(8)],
+        e.kind.as_str(),
         trunc(&clean(&e.label()), 28),
         trunc(&clean(e.login_name()), 28),
         trunc(&clean(e.primary_url().unwrap_or("")), 40)
@@ -464,10 +526,17 @@ fn load_input(path: &Path, fmt: Option<&str>) -> Result<formats::Imported> {
     Ok(imp)
 }
 
-fn write_plaintext(out: &Path, data: &[u8], warnings: &[String], ea: &ExportArgs, count: usize) -> Result<()> {
-    for w in warnings {
-        eprintln!("warning: {w}");
+fn write_plaintext(out: &Path, data: &[u8], report: &formats::ExportReport, ea: &ExportArgs) -> Result<()> {
+    for w in &report.warnings {
+        eprintln!("warning: {}", clean(w));
     }
+    if !report.skipped.is_empty() {
+        eprintln!("{} item(s) cannot be represented in this format and are skipped:", report.skipped.len());
+        for (l, r) in report.skipped.iter().take(30) {
+            eprintln!("  - {}: {}", clean(l), clean(r));
+        }
+    }
+    let count = report.written;
     if out.exists() && !ea.force {
         bail!("{} already exists (use --force to overwrite)", out.display());
     }
@@ -482,10 +551,7 @@ fn write_plaintext(out: &Path, data: &[u8], warnings: &[String], ea: &ExportArgs
     }
     storage::write_new_file(out, data, ea.force)?;
     println!("Wrote {count} entries to {}", out.display());
-    eprintln!(
-        "Reminder: after importing it elsewhere, destroy it with `passmanutil shred {}`",
-        out.display()
-    );
+    eprintln!("Reminder: after importing it elsewhere, destroy it with `passmanutil shred {}`", out.display());
     Ok(())
 }
 
@@ -527,6 +593,26 @@ fn shred_with_confirmation(files: &[PathBuf], passes: u32, allow_gui: bool) -> R
     Ok(())
 }
 
+/// Wait until the clipboard clear is due, or until any key is pressed.
+/// Raw mode makes Ctrl-C a key press, so it clears instead of killing us.
+fn wait_and_clear(cb: &mut SecureClipboard) {
+    use passmanutil::tui::app::poll_any_key;
+    let raw = std::io::stdin().is_terminal() && ratatui::crossterm::terminal::enable_raw_mode().is_ok();
+    while cb.has_pending() {
+        if raw {
+            if poll_any_key(std::time::Duration::from_millis(200)) {
+                cb.clear_now();
+            }
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        cb.tick();
+    }
+    if raw {
+        let _ = ratatui::crossterm::terminal::disable_raw_mode();
+    }
+}
+
 fn print_merge_report(r: &merge::MergeReport) {
     println!("{}", r.summary());
     for d in r.details.iter().take(50) {
@@ -541,13 +627,47 @@ fn print_merge_report(r: &merge::MergeReport) {
 
 fn run(cli: Cli) -> Result<()> {
     let g = &cli.global;
-    match cli.cmd {
-        Cmd::Formats => {
+    let Some(cmd) = cli.cmd else {
+        return tui::run(g.vault.clone().unwrap_or_else(default_vault));
+    };
+    match cmd {
+        Cmd::Tui => tui::run(g.vault.clone().unwrap_or_else(default_vault))?,
+        Cmd::Formats { matrix } => {
+            if matrix {
+                print!("{:<16}", "format");
+                for h in formats::MATRIX_HEADER {
+                    print!(" {h:<7}");
+                }
+                println!();
+                for f in formats::ALL_FORMATS {
+                    print!("{:<16}", f.id());
+                    for c in formats::matrix_row(*f) {
+                        print!(" {c:<7}");
+                    }
+                    println!();
+                }
+                println!(
+                    "\n✓ supported, · not supported. note = secure-note items, ident = identities, urls+ = several URLs per login,"
+                );
+                println!("passkey: ✓ = including the private key, meta = metadata only.");
+                println!("Data a target cannot hold is folded into notes unless --no-fold is given; private passkey");
+                println!("keys are only written to formats that use the same key encoding.");
+                return Ok(());
+            }
             println!("{:<16} {:<7} {:<7} description", "id", "import", "export");
             for f in formats::ALL_FORMATS {
-                println!("{:<16} {:<7} {:<7} {}", f.id(), "yes", if f.can_export() { "yes" } else { "no" }, f.description());
+                println!(
+                    "{:<16} {:<7} {:<7} {}",
+                    f.id(),
+                    "yes",
+                    if f.can_export() { "yes" } else { "no" },
+                    f.description()
+                );
             }
-            println!("\nAliases: edge/brave/opera/vivaldi=chrome, safari/icloud=apple-csv, bitwarden=bitwarden-csv, 1password=1password-csv, 1pux=1password-1pux");
+            println!(
+                "\nAliases: edge/brave/opera/vivaldi=chrome, safari/icloud=apple-csv, bitwarden=bitwarden-csv, 1password=1password-csv, 1pux=1password-1pux, proton=protonpass-csv"
+            );
+            println!("Use `formats --matrix` to see which item types each format can hold.");
         }
         Cmd::Init { allow_weak } => {
             let path = vault_path(g)?;
@@ -556,21 +676,31 @@ fn run(cli: Cli) -> Result<()> {
             }
             let pw = new_master_password(g, allow_weak)?;
             let params = KdfParams::default();
-            vaultfile::save(&path, &Vault::new(), &pw, &params)?;
-            println!("Created encrypted vault {} (Argon2id m={} MiB t={} p={}, XChaCha20-Poly1305)", path.display(), params.m_cost_kib / 1024, params.t_cost, params.p_cost);
+            VaultSession::create(&path, &pw, params)?;
+            println!(
+                "Created encrypted vault {} (Argon2id m={} MiB t={} p={}, XChaCha20-Poly1305)",
+                path.display(),
+                params.m_cost_kib / 1024,
+                params.t_cost,
+                params.p_cost
+            );
             println!("There is NO way to recover the vault without the master password. Keep a backup of both.");
         }
         Cmd::Import { file, format, merge: ma, dry_run, shred_source, create } => {
             let opts = ma.options()?;
             let imp = load_input(&file, format.as_deref())?;
             let n = imp.entries.len();
-            println!("Read {n} entries from {} (format: {})", file.display(), imp.detected.map(|f| f.id()).unwrap_or("?"));
+            println!(
+                "Read {n} items from {} (format: {})",
+                file.display(),
+                imp.detected.map(|f| f.id()).unwrap_or("?")
+            );
             let path = vault_path(g)?;
             let mut s = if !path.exists() && create {
                 let pw = new_master_password(g, false)?;
-                Session { path, vault: Vault::new(), password: pw, params: KdfParams::default() }
+                VaultSession::new_unsaved(&path, &pw, KdfParams::default())?
             } else {
-                Session::open(g)?
+                open_session(g)?
             };
             let report = merge::merge_into(&mut s.vault.entries, imp.entries, opts);
             print_merge_report(&report);
@@ -579,11 +709,18 @@ fn run(cli: Cli) -> Result<()> {
                 return Ok(());
             }
             s.save()?;
-            println!("Vault saved ({} entries). Previous version kept as {}", s.vault.entries.len(), storage::backup_path(&s.path).display());
+            println!(
+                "Vault saved ({} items). Previous version kept as {}",
+                s.vault.live().count(),
+                storage::backup_path(&s.path).display()
+            );
             if shred_source {
                 shred_with_confirmation(&[file], shred::DEFAULT_PASSES, true)?;
             } else {
-                eprintln!("Tip: the export file contains plaintext passwords; remove it with `passmanutil shred {}`", file.display());
+                eprintln!(
+                    "Tip: the export file contains plaintext passwords; remove it with `passmanutil shred {}`",
+                    file.display()
+                );
             }
         }
         Cmd::Export { format, out, filter, export } => {
@@ -591,14 +728,23 @@ fn run(cli: Cli) -> Result<()> {
             if !fmt.can_export() {
                 bail!("{} cannot be exported", fmt.id());
             }
-            let s = Session::open(g)?;
-            let entries: Vec<Entry> = s.vault.entries.iter().filter(|e| filter.as_ref().map(|q| matches(e, q)).unwrap_or(true)).cloned().collect();
-            let (data, warnings) = formats::export(&entries, fmt, export.options())?;
+            let s = open_session(g)?;
+            let entries: Vec<Entry> = s
+                .vault
+                .entries
+                .iter()
+                .filter(|e| filter.as_ref().map(|q| matches(e, q)).unwrap_or(true))
+                .cloned()
+                .collect();
+            let (data, report) = formats::export(&entries, fmt, export.options())?;
             let data = Zeroizing::new(data);
-            write_plaintext(&out, &data, &warnings, &export, entries.len())?;
+            write_plaintext(&out, &data, &report, &export)?;
         }
         Cmd::Convert { input, from, to, out, dedupe, merge: ma, export } => {
             let fmt = Format::parse(&to)?;
+            if !fmt.can_export() {
+                bail!("{} cannot be written", fmt.id());
+            }
             let imp = load_input(&input, from.as_deref())?;
             let mut entries = imp.entries;
             if dedupe {
@@ -606,104 +752,103 @@ fn run(cli: Cli) -> Result<()> {
                 print_merge_report(&r);
                 entries = e;
             }
-            let (data, warnings) = formats::export(&entries, fmt, export.options())?;
+            let (data, report) = formats::export(&entries, fmt, export.options())?;
             let data = Zeroizing::new(data);
-            write_plaintext(&out, &data, &warnings, &export, entries.len())?;
+            write_plaintext(&out, &data, &report, &export)?;
         }
         Cmd::Merge { inputs, out, to, merge: ma, export } => {
             let opts = ma.options()?;
             let mut all = Vec::new();
             for f in &inputs {
                 let imp = load_input(f, None)?;
-                println!("Read {} entries from {}", imp.entries.len(), f.display());
+                println!("Read {} items from {}", imp.entries.len(), f.display());
                 let r = merge::merge_into(&mut all, imp.entries, opts);
                 print_merge_report(&r);
             }
             match out {
                 Some(out) => {
                     let fmt = Format::parse(&to)?;
-                    let (data, warnings) = formats::export(&all, fmt, export.options())?;
+                    let (data, report) = formats::export(&all, fmt, export.options())?;
                     let data = Zeroizing::new(data);
-                    write_plaintext(&out, &data, &warnings, &export, all.len())?;
+                    write_plaintext(&out, &data, &report, &export)?;
                 }
                 None => {
-                    let mut s = Session::open(g)?;
+                    let mut s = open_session(g)?;
                     let r = merge::merge_into(&mut s.vault.entries, all, opts);
                     print_merge_report(&r);
                     s.save()?;
-                    println!("Vault saved ({} entries)", s.vault.entries.len());
+                    println!("Vault saved ({} items)", s.vault.live().count());
                 }
             }
         }
         Cmd::Dedupe { merge: ma, dry_run } => {
-            let mut s = Session::open(g)?;
-            let before = s.vault.entries.len();
+            let mut s = open_session(g)?;
+            let before = s.vault.live().count();
             let entries = std::mem::take(&mut s.vault.entries);
             let (entries, r) = merge::dedupe(entries, ma.options()?);
             s.vault.entries = entries;
             print_merge_report(&r);
-            println!("{before} -> {} entries", s.vault.entries.len());
+            let after = s.vault.live().count();
+            println!("{before} -> {after} items");
             if dry_run {
                 println!("(dry run: vault not modified)");
-            } else if s.vault.entries.len() != before || r.merged_identical > 0 {
+            } else if after != before || r.merged_identical > 0 {
                 s.save()?;
                 println!("Vault saved.");
             }
         }
-        Cmd::List { query } => {
-            let s = Session::open(g)?;
-            let mut n = 0;
-            for e in s.vault.entries.iter().filter(|e| query.as_ref().map(|q| matches(e, q)).unwrap_or(true)) {
+        Cmd::List { query, kind, trash } => {
+            let s = open_session(g)?;
+            let kind = kind.map(|k| EntryKind::parse(&k));
+            let mut rows: Vec<&Entry> = s
+                .vault
+                .entries
+                .iter()
+                .filter(|e| e.is_trashed() == trash)
+                .filter(|e| kind.map(|k| e.kind == k).unwrap_or(true))
+                .filter(|e| query.as_ref().map(|q| matches(e, q)).unwrap_or(true))
+                .collect();
+            rows.sort_by_cached_key(|e| e.label().to_lowercase());
+            for e in &rows {
                 print_row(e);
-                n += 1;
             }
-            println!("{n} entr{}", if n == 1 { "y" } else { "ies" });
+            let n = rows.len();
+            println!("{n} item{}", if n == 1 { "" } else { "s" });
         }
         Cmd::Show { query, reveal, history } => {
-            let s = Session::open(g)?;
-            let e = &s.vault.entries[find_one(&s.vault, &query)?];
-            let p = |k: &str, v: &str| {
-                if !v.is_empty() {
-                    println!("{k:<16} {}", clean(v));
+            let s = open_session(g)?;
+            let e = &s.vault.entries
+                [find_one(&s.vault.entries, &query, false).or_else(|_| find_one(&s.vault.entries, &query, true))?];
+            if reveal && e.reprompt && !g.password_stdin {
+                let pw = read_secret("This item asks for the master password again: ", g)?;
+                if !s.verify_password(&pw) {
+                    bail!("wrong master password");
                 }
-            };
-            p("id", &e.id);
-            p("kind", e.kind.as_str());
-            p("title", &e.title);
-            p("username", &e.username);
-            p("email", &e.email);
-            p("password", &if reveal { e.password.clone() } else { util::mask(&e.password) });
-            for (i, u) in e.urls.iter().enumerate() {
-                p(if i == 0 { "url" } else { "" }, u);
             }
-            p("folder", &e.folder);
-            p("tags", &e.tags.join(", "));
-            p("totp", &if e.totp.is_empty() { String::new() } else if reveal { e.totp.clone() } else { "(set — use `totp`)".into() });
-            for f in &e.fields {
-                let v = if f.hidden && !reveal { util::mask(&f.value) } else { f.value.clone() };
-                p(&format!("[{}]", trunc(&f.name, 14)), &v);
+            println!("id             {}", e.id);
+            for line in tui::view::detail_text(e, reveal) {
+                println!("{line}");
             }
-            if !e.notes.is_empty() {
-                println!("notes:\n{}", clean(&e.notes));
-            }
-            p("created", &e.created.map(util::fmt_time).unwrap_or_default());
-            p("modified", &e.modified.map(util::fmt_time).unwrap_or_default());
-            p("pw changed", &e.password_changed.map(util::fmt_time).unwrap_or_default());
-            p("sources", &e.sources.join(", "));
-            if !e.password_history.is_empty() {
-                if reveal && history {
-                    println!("password history:");
-                    for h in &e.password_history {
-                        println!("  {}  {}", h.retired.map(util::fmt_date).unwrap_or_else(|| "?".into()), clean(&h.password));
-                    }
-                } else {
-                    println!("{:<16} {} old password(s) (use --reveal --history)", "history", e.password_history.len());
+            if !e.password_history.is_empty() && reveal && history {
+                println!("\nPassword history:");
+                for h in &e.password_history {
+                    println!(
+                        "  {}  {}",
+                        h.retired.map(util::fmt_date).unwrap_or_else(|| "?".into()),
+                        clean(&h.password)
+                    );
                 }
+            } else if !e.password_history.is_empty() {
+                println!("(use --reveal --history to see previous passwords)");
             }
         }
-        Cmd::Add { title, url, username, email, notes, folder, generate } => {
-            let mut s = Session::open(g)?;
-            let mut e = Entry::new();
+        Cmd::Add { title, kind, url, username, email, notes, folder, generate } => {
+            let kind = match EntryKind::parse(&kind) {
+                k @ (EntryKind::Login | EntryKind::Note) => k,
+                _ => bail!("--kind must be login or note here; use the terminal UI for cards, identities and SSH keys"),
+            };
+            let mut s = open_session(g)?;
+            let mut e = Entry::new_kind(kind);
             e.title = title;
             if let Some(u) = url {
                 e.add_url(&u);
@@ -712,32 +857,36 @@ fn run(cli: Cli) -> Result<()> {
             e.email = email.unwrap_or_default();
             e.notes = notes.unwrap_or_default();
             e.folder = folder.unwrap_or_default();
-            e.password = match generate {
-                Some(len) => generator::password(&generator::PasswordSpec { length: len, ..Default::default() })?.0,
-                None => {
-                    if g.password_stdin {
-                        bail!("with --password-stdin, use --generate for new entries");
+            if kind == EntryKind::Login {
+                e.password = match generate {
+                    Some(len) => generator::password(&generator::PasswordSpec { length: len, ..Default::default() })?.0,
+                    None => {
+                        if g.password_stdin {
+                            bail!("with --password-stdin, use --generate for new entries");
+                        }
+                        let pw = Zeroizing::new(rpassword::prompt_password("Password for the new entry: ")?);
+                        pw.to_string()
                     }
-                    let pw = Zeroizing::new(rpassword::prompt_password("Password for the new entry: ")?);
-                    pw.to_string()
-                }
-            };
+                };
+            }
             let now = util::now();
             e.created = Some(now);
             e.modified = Some(now);
-            e.password_changed = Some(now);
-            e.add_source("manual");
-            let a = insights::analyze_password(&e.password, &[]);
-            if a.score < 3 {
-                eprintln!("warning: this password is weak (zxcvbn {}/4)", a.score);
+            if !e.password.is_empty() {
+                e.password_changed = Some(now);
+                let a = insights::analyze_password(&e.password, &[]);
+                if a.score < 3 {
+                    eprintln!("warning: this password is weak (zxcvbn {}/4)", a.score);
+                }
             }
+            e.add_source("manual");
             println!("Added {} ({})", clean(&e.label()), &e.id[..8]);
             s.vault.entries.push(e);
             s.save()?;
         }
         Cmd::SetPassword { query, generate } => {
-            let mut s = Session::open(g)?;
-            let i = find_one(&s.vault, &query)?;
+            let mut s = open_session(g)?;
+            let i = find_one(&s.vault.entries, &query, false)?;
             let newpw = match generate {
                 Some(len) => generator::password(&generator::PasswordSpec { length: len, ..Default::default() })?.0,
                 None => {
@@ -754,23 +903,147 @@ fn run(cli: Cli) -> Result<()> {
             println!("Password updated for {} (previous one kept in history)", clean(&e.label()));
             s.save()?;
         }
-        Cmd::Remove { query, yes } => {
-            let mut s = Session::open(g)?;
-            let i = find_one(&s.vault, &query)?;
+        Cmd::Remove { query, permanent, yes } => {
+            let mut s = open_session(g)?;
+            let i = find_one(&s.vault.entries, &query, false).or_else(|_| find_one(&s.vault.entries, &query, true))?;
             print_row(&s.vault.entries[i]);
-            if !yes && !confirm::yes_no("Remove this entry from the vault?") {
+            if permanent || s.vault.entries[i].is_trashed() {
+                if !yes && !confirm::yes_no("Delete this item permanently?") {
+                    bail!("cancelled");
+                }
+                s.vault.entries.remove(i);
+                s.save()?;
+                println!("Deleted. (The previous vault version is in {})", storage::backup_path(&s.path).display());
+            } else {
+                s.vault.entries[i].deleted = Some(util::now());
+                s.save()?;
+                println!("Moved to the trash (undo with `passmanutil restore`).");
+            }
+        }
+        Cmd::Restore { query } => {
+            let mut s = open_session(g)?;
+            let i = find_one(&s.vault.entries, &query, true)?;
+            s.vault.entries[i].deleted = None;
+            s.save()?;
+            println!("Restored {}", clean(&s.vault.entries[i].label()));
+        }
+        Cmd::EmptyTrash { expired, yes } => {
+            let mut s = open_session(g)?;
+            let days = if expired { s.vault.settings.trash_retention_days } else { 0 };
+            if expired && days == 0 {
+                println!("Trash retention is off (0 days); nothing to do.");
+                return Ok(());
+            }
+            let n = s.vault.entries.iter().filter(|e| e.is_trashed()).count();
+            if n == 0 {
+                println!("The trash is empty.");
+                return Ok(());
+            }
+            if !expired && !yes && !confirm::yes_no(&format!("Permanently delete {n} item(s) in the trash?")) {
                 bail!("cancelled");
             }
-            s.vault.entries.remove(i);
+            let removed = s.vault.purge_trash(days);
             s.save()?;
-            println!("Removed. (The previous vault version is in {})", storage::backup_path(&s.path).display());
+            println!("Deleted {removed} item(s) permanently.");
+        }
+        Cmd::Copy { query, field, clear_after } => {
+            let mut s = open_session(g)?;
+            let i = find_one(&s.vault.entries, &query, false)?;
+            let e = &s.vault.entries[i];
+            let secret = matches!(field.as_str(), "password" | "totp");
+            if secret && e.reprompt && !g.password_stdin {
+                let pw = read_secret("This item asks for the master password again: ", g)?;
+                if !s.verify_password(&pw) {
+                    bail!("wrong master password");
+                }
+            }
+            let value = Zeroizing::new(match field.as_str() {
+                "password" => {
+                    tui::app::primary_secret(e).map(|(_, v)| v).context("this item has no password or secret")?
+                }
+                "username" => {
+                    if e.login_name().is_empty() {
+                        bail!("this item has no username");
+                    }
+                    e.login_name().to_string()
+                }
+                "url" => e.primary_url().context("this item has no URL")?.to_string(),
+                "totp" => {
+                    if e.totp.is_empty() {
+                        bail!("this item has no TOTP secret");
+                    }
+                    let cfg = totp::parse(&e.totp)?;
+                    totp::totp_at(&cfg, util::now().max(0) as u64).0
+                }
+                other => bail!("unknown field '{other}' (use password, username, totp or url)"),
+            });
+            let secs = clear_after.unwrap_or(s.vault.settings.clipboard_clear_secs);
+            let label = e.label();
+            s.vault.entries[i].last_used = Some(util::now());
+            let mut cb = SecureClipboard::new();
+            cb.copy(&value, if secret { secs } else { 0 })?;
+            drop(value);
+            let _ = s.save();
+            drop(s); // forget the decrypted vault while we wait
+            println!("Copied the {field} of {} to the clipboard.", clean(&label));
+            if secret && secs > 0 {
+                println!("It will be cleared in {secs} s; press any key to clear it now.");
+                wait_and_clear(&mut cb);
+                println!("Clipboard cleared.");
+            } else {
+                // On X11/Wayland the clipboard is owned by this process: give
+                // clipboard managers a moment to take it over.
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }
+        }
+        Cmd::Settings { auto_lock, clipboard_clear, max_password_age, generator_length, trash_retention } => {
+            let mut s = open_session(g)?;
+            let changed = auto_lock.is_some()
+                || clipboard_clear.is_some()
+                || max_password_age.is_some()
+                || generator_length.is_some()
+                || trash_retention.is_some();
+            let st = &mut s.vault.settings;
+            if let Some(v) = auto_lock {
+                if v != 0 && v < 30 {
+                    bail!("--auto-lock must be 0 (off) or at least 30 seconds");
+                }
+                st.auto_lock_secs = v;
+            }
+            if let Some(v) = clipboard_clear {
+                st.clipboard_clear_secs = v;
+            }
+            if let Some(v) = max_password_age {
+                st.max_password_age_days = v;
+            }
+            if let Some(v) = generator_length {
+                if !(8..=256).contains(&v) {
+                    bail!("--generator-length must be 8-256");
+                }
+                st.generator_length = v;
+            }
+            if let Some(v) = trash_retention {
+                st.trash_retention_days = v;
+            }
+            println!("auto-lock          {} s", st.auto_lock_secs);
+            println!("clipboard-clear    {} s", st.clipboard_clear_secs);
+            println!("max-password-age   {} days", st.max_password_age_days);
+            println!("generator-length   {}", st.generator_length);
+            println!("trash-retention    {} days", st.trash_retention_days);
+            if changed {
+                s.save()?;
+                println!("Settings saved.");
+            }
         }
         Cmd::Audit { input, format, hibp, blocklist, max_age_days, all, json } => {
-            let entries = match &input {
-                Some(f) => load_input(f, format.as_deref())?.entries,
-                None => Session::open(g)?.vault.entries.clone(),
+            let (entries, default_age) = match &input {
+                Some(f) => (load_input(f, format.as_deref())?.entries, 365),
+                None => {
+                    let s = open_session(g)?;
+                    (s.vault.entries.clone(), s.vault.settings.max_password_age_days)
+                }
             };
-            let opts = InsightOptions { hibp_file: hibp, blocklist, max_age_days };
+            let opts = InsightOptions { hibp_file: hibp, blocklist, max_age_days: max_age_days.unwrap_or(default_age) };
             let r = insights::report(&entries, &opts)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&r)?);
@@ -796,7 +1069,9 @@ fn run(cli: Cli) -> Result<()> {
                 println!("Suggestion:      {s}");
             }
             if a.length < 15 {
-                println!("Note:            NIST SP 800-63B-4 asks for at least 15 characters for passwords used without 2FA.");
+                println!(
+                    "Note:            NIST SP 800-63B-4 asks for at least 15 characters for passwords used without 2FA."
+                );
             }
             if let Some(h) = hibp {
                 let mut f = insights::PwnedFile::open(&h)?;
@@ -806,7 +1081,20 @@ fn run(cli: Cli) -> Result<()> {
                 }
             }
         }
-        Cmd::Generate { length, words, pin, no_upper, no_lower, no_digits, no_symbols, no_ambiguous, separator, capitalize, number, count } => {
+        Cmd::Generate {
+            length,
+            words,
+            pin,
+            no_upper,
+            no_lower,
+            no_digits,
+            no_symbols,
+            no_ambiguous,
+            separator,
+            capitalize,
+            number,
+            count,
+        } => {
             if count == 0 || count > 1000 {
                 bail!("--count must be between 1 and 1000");
             }
@@ -815,7 +1103,12 @@ fn run(cli: Cli) -> Result<()> {
                 let (s, b) = if let Some(n) = pin {
                     generator::pin(n)?
                 } else if let Some(w) = words {
-                    generator::passphrase(&generator::PassphraseSpec { words: w, separator: separator.clone(), capitalize, add_number: number })?
+                    generator::passphrase(&generator::PassphraseSpec {
+                        words: w,
+                        separator: separator.clone(),
+                        capitalize,
+                        add_number: number,
+                    })?
                 } else {
                     generator::password(&generator::PasswordSpec {
                         length,
@@ -835,8 +1128,8 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Totp { query } => {
             let (secret, label) = match query {
                 Some(q) => {
-                    let s = Session::open(g)?;
-                    let e = &s.vault.entries[find_one(&s.vault, &q)?];
+                    let s = open_session(g)?;
+                    let e = &s.vault.entries[find_one(&s.vault.entries, &q, false)?];
                     if e.totp.is_empty() {
                         bail!("{} has no TOTP secret stored", clean(&e.label()));
                     }
@@ -854,40 +1147,62 @@ fn run(cli: Cli) -> Result<()> {
             shred_with_confirmation(&files, passes, !no_gui)?;
         }
         Cmd::Passwd { kdf_memory_mib, kdf_iterations, allow_weak } => {
-            let mut s = Session::open(g)?;
+            let mut s = open_session(g)?;
             eprintln!("Vault unlocked. Now choose the new master password.");
             let newpw = new_master_password(g, allow_weak)?;
+            let mut params = s.params();
             if let Some(m) = kdf_memory_mib {
-                s.params.m_cost_kib = m.checked_mul(1024).context("memory too large")?;
+                params.m_cost_kib = m.checked_mul(1024).context("memory too large")?;
             }
             if let Some(t) = kdf_iterations {
-                s.params.t_cost = t;
+                params.t_cost = t;
             }
-            s.password = newpw;
-            s.save()?;
-            println!("Master password changed. Note: {} still opens with the OLD password; shred it once you have verified the new one.", storage::backup_path(&s.path).display());
+            s.change_password(&newpw, params)?;
+            println!(
+                "Master password changed. Note: {} still opens with the OLD password; shred it once you have verified the new one.",
+                storage::backup_path(&s.path).display()
+            );
         }
         Cmd::Info => {
-            let s = Session::open(g)?;
+            let s = open_session(g)?;
             let v = &s.vault;
+            let p = s.params();
             println!("Vault:        {}", s.path.display());
-            println!("Encryption:   XChaCha20-Poly1305, key from Argon2id (m={} MiB, t={}, p={})", s.params.m_cost_kib / 1024, s.params.t_cost, s.params.p_cost);
-            println!("Entries:      {}", v.entries.len());
-            let count = |k: passmanutil::model::EntryKind| v.entries.iter().filter(|e| e.kind == k).count();
-            use passmanutil::model::EntryKind as K;
-            println!("  logins {}, notes {}, cards {}, identities {}, other {}", count(K::Login), count(K::Note), count(K::Card), count(K::Identity), count(K::Other));
-            println!("  with TOTP: {}", v.entries.iter().filter(|e| !e.totp.is_empty()).count());
-            println!("  flagged merge-conflict: {}", v.entries.iter().filter(|e| e.tags.iter().any(|t| t == merge::CONFLICT_TAG)).count());
+            println!(
+                "Encryption:   XChaCha20-Poly1305, key from Argon2id (m={} MiB, t={}, p={})",
+                p.m_cost_kib / 1024,
+                p.t_cost,
+                p.p_cost
+            );
+            println!("Format:       version {}", v.format_version);
+            println!(
+                "Items:        {} ({} in trash)",
+                v.live().count(),
+                v.entries.iter().filter(|e| e.is_trashed()).count()
+            );
+            let parts: Vec<String> = ALL_KINDS
+                .iter()
+                .map(|k| format!("{} {}", v.live().filter(|e| e.kind == *k).count(), k.display().to_lowercase()))
+                .collect();
+            println!("  {}", parts.join(", "));
+            println!("  with TOTP: {}", v.live().filter(|e| !e.totp.is_empty()).count());
+            println!("  passkeys: {}", v.live().map(|e| e.passkeys.len()).sum::<usize>());
+            println!(
+                "  flagged for review: {}",
+                v.live()
+                    .filter(|e| e.tags.iter().any(|t| t == merge::CONFLICT_TAG || t == merge::POSSIBLE_DUP_TAG))
+                    .count()
+            );
             println!("Created:      {}", v.created.map(util::fmt_time).unwrap_or_default());
             println!("Modified:     {}", v.modified.map(util::fmt_time).unwrap_or_default());
         }
         Cmd::Verify => {
-            let s = Session::open(g)?;
+            let s = open_session(g)?;
             let mut ids = std::collections::HashSet::new();
             let dups = s.vault.entries.iter().filter(|e| !ids.insert(e.id.clone())).count();
-            println!("OK: vault decrypted and authenticated; {} entries", s.vault.entries.len());
+            println!("OK: vault decrypted and authenticated; {} items", s.vault.entries.len());
             if dups > 0 {
-                println!("warning: {dups} duplicate entry id(s)");
+                println!("warning: {dups} duplicate item id(s)");
             }
         }
         Cmd::Backup { out, force } => {
@@ -910,7 +1225,17 @@ fn print_audit(r: &insights::Report, all: bool) {
     let c = |k: &str| r.counts.get(k).copied().unwrap_or(0);
     println!(
         "Issues: {} breached, {} blocklisted, {} weak, {} fair, {} reused, {} similar, {} short, {} contain names, {} http, {} empty, {} old",
-        c("breached"), c("blocklisted"), c("weak"), c("fair"), c("reused"), c("similar"), c("short"), c("personal"), c("http"), c("empty"), c("old")
+        c("breached"),
+        c("blocklisted"),
+        c("weak"),
+        c("fair"),
+        c("reused"),
+        c("similar"),
+        c("short"),
+        c("personal"),
+        c("http"),
+        c("empty"),
+        c("old")
     );
     if !r.reused_groups.is_empty() {
         println!("\nReused passwords ({} groups):", r.reused_groups.len());
@@ -936,5 +1261,7 @@ fn print_audit(r: &insights::Report, all: bool) {
             println!("    {:<8} {}", i.severity.as_str(), i.message);
         }
     }
-    println!("\nMethod: zxcvbn guess estimation (Wheeler, USENIX Security 2016); length/blocklist rules from NIST SP 800-63B-4. Everything runs offline.");
+    println!(
+        "\nMethod: zxcvbn guess estimation (Wheeler, USENIX Security 2016); length/blocklist rules from NIST SP 800-63B-4. Everything runs offline."
+    );
 }

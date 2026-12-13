@@ -154,7 +154,10 @@ impl PwnedFile {
             && first.as_bytes()[..40].iter().all(|b| b.is_ascii_hexdigit())
             && first.as_bytes()[40] == b':';
         if !ok {
-            bail!("{} does not look like a Pwned Passwords SHA-1 file (expected lines like 'HASH:COUNT', ordered by hash)", path.display());
+            bail!(
+                "{} does not look like a Pwned Passwords SHA-1 file (expected lines like 'HASH:COUNT', ordered by hash)",
+                path.display()
+            );
         }
         Ok(me)
     }
@@ -205,10 +208,10 @@ impl PwnedFile {
             }
         }
         // The very first line is never reached via a mid > 0 probe.
-        if let Some((_, line)) = self.line_at(0)? {
-            if line.get(..40).map(|h| h.eq_ignore_ascii_case(&hash)).unwrap_or(false) {
-                return Ok(line[41..].trim().parse().unwrap_or(1));
-            }
+        if let Some((_, line)) = self.line_at(0)?
+            && line.get(..40).map(|h| h.eq_ignore_ascii_case(&hash)).unwrap_or(false)
+        {
+            return Ok(line[41..].trim().parse().unwrap_or(1));
         }
         Ok(0)
     }
@@ -239,7 +242,8 @@ pub fn base_form(pw: &str) -> String {
         })
         .collect();
     // Undo leet first, then strip trailing digits/symbols from the original's shape.
-    let orig_trimmed_len = pw.trim_end_matches(|c: char| c.is_ascii_digit() || c.is_ascii_punctuation()).chars().count();
+    let orig_trimmed_len =
+        pw.trim_end_matches(|c: char| c.is_ascii_digit() || c.is_ascii_punctuation()).chars().count();
     lower.chars().take(orig_trimmed_len.max(1)).collect()
 }
 
@@ -273,10 +277,10 @@ fn user_inputs_for(e: &Entry) -> Vec<String> {
             v.push(s.trim().to_lowercase());
         }
     }
-    if let Some(local) = e.email.split('@').next() {
-        if !local.is_empty() {
-            v.push(local.to_lowercase());
-        }
+    if let Some(local) = e.email.split('@').next()
+        && !local.is_empty()
+    {
+        v.push(local.to_lowercase());
     }
     if let Some(h) = e.primary_url().and_then(crate::util::host_of) {
         for label in h.split('.') {
@@ -304,6 +308,7 @@ pub fn report(entries: &[Entry], opts: &InsightOptions) -> Result<Report> {
     // Only real credentials are analysed.
     let creds: Vec<&Entry> = entries
         .iter()
+        .filter(|e| !e.is_trashed())
         .filter(|e| !e.password.is_empty() || (e.kind == EntryKind::Login && !e.urls.is_empty()))
         .collect();
 
@@ -370,7 +375,11 @@ pub fn report(entries: &[Entry], opts: &InsightOptions) -> Result<Report> {
         let login = crate::util::sanitize_for_terminal(e.login_name());
         let mut analysis = None;
         if e.password.is_empty() {
-            issues.push(Issue { severity: Severity::Low, code: "empty", message: "login has no password stored".into() });
+            issues.push(Issue {
+                severity: Severity::Low,
+                code: "empty",
+                message: "login has no password stored".into(),
+            });
         } else {
             let inputs = user_inputs_for(e);
             let inputs_ref: Vec<&str> = inputs.iter().map(|s| s.as_str()).collect();
@@ -391,28 +400,46 @@ pub fn report(entries: &[Entry], opts: &InsightOptions) -> Result<Report> {
                 issues.push(Issue {
                     severity: Severity::Critical,
                     code: "breached",
-                    message: format!("appears {breached} time(s) in known data breaches (Pwned Passwords); change it now"),
+                    message: format!(
+                        "appears {breached} time(s) in known data breaches (Pwned Passwords); change it now"
+                    ),
                 });
             }
             if blocked {
-                issues.push(Issue { severity: Severity::Critical, code: "blocklisted", message: "is on your password blocklist".into() });
+                issues.push(Issue {
+                    severity: Severity::Critical,
+                    code: "blocklisted",
+                    message: "is on your password blocklist".into(),
+                });
             }
             match a.score {
                 0 | 1 => issues.push(Issue {
                     severity: Severity::High,
                     code: "weak",
-                    message: format!("very guessable (zxcvbn score {}/4, ~10^{:.1} guesses){}", a.score, a.guesses_log10, a.warning.as_ref().map(|w| format!(": {w}")).unwrap_or_default()),
+                    message: format!(
+                        "very guessable (zxcvbn score {}/4, ~10^{:.1} guesses){}",
+                        a.score,
+                        a.guesses_log10,
+                        a.warning.as_ref().map(|w| format!(": {w}")).unwrap_or_default()
+                    ),
                 }),
                 2 => issues.push(Issue {
                     severity: Severity::Medium,
                     code: "fair",
-                    message: format!("only somewhat guessable (zxcvbn score 2/4){}", a.warning.as_ref().map(|w| format!(": {w}")).unwrap_or_default()),
+                    message: format!(
+                        "only somewhat guessable (zxcvbn score 2/4){}",
+                        a.warning.as_ref().map(|w| format!(": {w}")).unwrap_or_default()
+                    ),
                 }),
                 _ => {}
             }
             let min_len = if e.totp.is_empty() { 15 } else { 8 };
             if a.length < 8 {
-                issues.push(Issue { severity: Severity::High, code: "short", message: format!("only {} characters; NIST SP 800-63B-4 minimum is 8 even with 2FA", a.length) });
+                issues.push(Issue {
+                    severity: Severity::High,
+                    code: "short",
+                    message: format!("only {} characters; NIST SP 800-63B-4 minimum is 8 even with 2FA", a.length),
+                });
             } else if a.length < min_len {
                 issues.push(Issue {
                     severity: Severity::Low,
@@ -422,34 +449,57 @@ pub fn report(entries: &[Entry], opts: &InsightOptions) -> Result<Report> {
             }
             let reuse = by_pw.get(e.password.as_str()).map(|v| v.len()).unwrap_or(1);
             if reuse > 1 {
-                issues.push(Issue { severity: Severity::High, code: "reused", message: format!("same password used by {} other entr{}", reuse - 1, if reuse == 2 { "y" } else { "ies" }) });
+                issues.push(Issue {
+                    severity: Severity::High,
+                    code: "reused",
+                    message: format!(
+                        "same password used by {} other entr{}",
+                        reuse - 1,
+                        if reuse == 2 { "y" } else { "ies" }
+                    ),
+                });
             }
-            if let Some(&ui) = uniq_index.get(e.password.as_str()) {
-                if similar_flag[ui] {
-                    let g = sim_groups.get(&dsu.find(ui)).map(|v| v.len()).unwrap_or(1);
-                    issues.push(Issue { severity: Severity::Medium, code: "similar", message: format!("nearly identical to {} other password(s) (simple variations are easy to guess)", g.saturating_sub(1)) });
-                }
+            if let Some(&ui) = uniq_index.get(e.password.as_str())
+                && similar_flag[ui]
+            {
+                let g = sim_groups.get(&dsu.find(ui)).map(|v| v.len()).unwrap_or(1);
+                issues.push(Issue {
+                    severity: Severity::Medium,
+                    code: "similar",
+                    message: format!(
+                        "nearly identical to {} other password(s) (simple variations are easy to guess)",
+                        g.saturating_sub(1)
+                    ),
+                });
             }
             let lowpw = e.password.to_lowercase();
             if let Some(hit) = inputs.iter().find(|s| s.chars().count() >= 4 && lowpw.contains(s.as_str())) {
-                issues.push(Issue { severity: Severity::Medium, code: "personal", message: format!("contains the account/site name '{}'", crate::util::sanitize_for_terminal(hit)) });
+                issues.push(Issue {
+                    severity: Severity::Medium,
+                    code: "personal",
+                    message: format!("contains the account/site name '{}'", crate::util::sanitize_for_terminal(hit)),
+                });
             }
-            if opts.max_age_days > 0 {
-                if let Some(t) = e.password_age_ref() {
-                    let days = (now - t) / 86_400;
-                    if days > opts.max_age_days as i64 {
-                        issues.push(Issue {
+            if opts.max_age_days > 0
+                && let Some(t) = e.password_age_ref()
+            {
+                let days = (now - t) / 86_400;
+                if days > opts.max_age_days as i64 {
+                    issues.push(Issue {
                             severity: Severity::Info,
                             code: "old",
                             message: format!("unchanged for {days} days (NIST does not require periodic changes; rotate if you suspect exposure)"),
                         });
-                    }
                 }
             }
             analysis = Some(a);
         }
         if e.urls.iter().any(|u| u.trim().to_ascii_lowercase().starts_with("http://")) {
-            issues.push(Issue { severity: Severity::Medium, code: "http", message: "login URL uses unencrypted http://".into() });
+            issues.push(Issue {
+                severity: Severity::Medium,
+                code: "http",
+                message: "login URL uses unencrypted http://".into(),
+            });
         }
         let pen: u32 = issues.iter().map(|x| x.severity.penalty()).sum::<u32>().min(100);
         total_penalty += pen as u64;
@@ -461,8 +511,15 @@ pub fn report(entries: &[Entry], opts: &InsightOptions) -> Result<Report> {
         out_entries.push(EntryInsight { id: e.id.clone(), label, login, analysis, issues });
     }
 
-    let lbl = |e: &Entry| format!("{} ({})", crate::util::sanitize_for_terminal(&e.label()), crate::util::sanitize_for_terminal(e.login_name()));
-    let mut reused_groups: Vec<Vec<String>> = by_pw.values().filter(|v| v.len() > 1).map(|v| v.iter().map(|&i| lbl(creds[i])).collect()).collect();
+    let lbl = |e: &Entry| {
+        format!(
+            "{} ({})",
+            crate::util::sanitize_for_terminal(&e.label()),
+            crate::util::sanitize_for_terminal(e.login_name())
+        )
+    };
+    let mut reused_groups: Vec<Vec<String>> =
+        by_pw.values().filter(|v| v.len() > 1).map(|v| v.iter().map(|&i| lbl(creds[i])).collect()).collect();
     reused_groups.sort_by_key(|g| std::cmp::Reverse(g.len()));
     let mut similar_groups: Vec<Vec<String>> = sim_groups
         .values()
@@ -537,7 +594,10 @@ mod tests {
             .map(|(i, p)| format!("{}:{}", crate::util::hex(&Sha1::digest(p.as_bytes())).to_ascii_uppercase(), i + 1))
             .collect();
         for i in 0..2000u32 {
-            lines.push(format!("{}:7", crate::util::hex(&Sha1::digest(format!("filler{i}").as_bytes())).to_ascii_uppercase()));
+            lines.push(format!(
+                "{}:7",
+                crate::util::hex(&Sha1::digest(format!("filler{i}").as_bytes())).to_ascii_uppercase()
+            ));
         }
         lines.sort();
         let mut f = tempfile::NamedTempFile::new().unwrap();
@@ -559,8 +619,12 @@ mod tests {
         for l in [first, last] {
             let cnt: u64 = l[41..].parse().unwrap();
             // Find which password produced it.
-            let p = pws.iter().map(|s| s.to_string()).chain((0..2000).map(|i| format!("filler{i}")))
-                .find(|p| crate::util::hex(&Sha1::digest(p.as_bytes())).to_ascii_uppercase() == l[..40]).unwrap();
+            let p = pws
+                .iter()
+                .map(|s| s.to_string())
+                .chain((0..2000).map(|i| format!("filler{i}")))
+                .find(|p| crate::util::hex(&Sha1::digest(p.as_bytes())).to_ascii_uppercase() == l[..40])
+                .unwrap();
             assert_eq!(pf.count(&p).unwrap(), cnt);
         }
     }

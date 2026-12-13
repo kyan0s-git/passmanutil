@@ -1,21 +1,30 @@
-//! Safe, lossless merging and de-duplication.
+//! Safe, lossless merging and de-duplication of every item type.
 //!
-//! Two entries are considered the *same account* when they have the same
-//! kind, the same host (or, in `--loose` mode, the same registrable site)
-//! and the same username/e-mail (case-insensitive). Entries without a URL
-//! fall back to their title. Secure notes only match when their content is
-//! identical or one contains the other.
+//! **Matching.** Two items are considered the *same thing* when:
+//! * logins: same host (or registrable site with `--loose`) — taken from the
+//!   first URL, or from a passkey's relying-party id for passkey-only logins —
+//!   and the same username/e-mail (case-insensitive); without any URL, the
+//!   same title and username;
+//! * secure notes: same title;
+//! * payment cards: same card number (digits only);
+//! * identities: same full name and e-mail;
+//! * SSH keys: same fingerprint or public key.
 //!
-//! Merging never discards information:
-//! * URLs, tags, custom fields, sources and password history are unioned.
-//! * Differing notes are concatenated (unless one already contains the other).
-//! * A differing password is never dropped: depending on the policy the
+//! Items in the trash are never used as merge targets.
+//!
+//! **Merging never discards information:**
+//! * URLs, tags, custom fields, passkeys, sources and password history are
+//!   unioned (passkeys are matched by credential id and their attributes
+//!   combined);
+//! * differing notes are concatenated under a "merged from" marker, unless
+//!   one already contains the other;
+//! * a differing password is never dropped: depending on the policy the
 //!   newer one becomes current and the other moves to password history, or
-//!   both entries are kept side-by-side.
-//! * Other differing scalar values (title, e-mail, folder, TOTP) are kept as
-//!   "Alternate ..." custom fields.
-//! * Every entry with a password conflict is tagged `merge-conflict` so you
-//!   can review it.
+//!   both items are kept side-by-side;
+//! * other differing values (title, e-mail, folder, TOTP, every card /
+//!   identity / SSH attribute) are kept as "Alternate ..." custom fields;
+//! * every item with a conflict (password or note text) is tagged
+//!   `merge-conflict` for review.
 
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -25,11 +34,12 @@ use crate::util::{append_paragraph, host_of, site_of};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConflictPolicy {
-    /// The most recently changed password becomes current; the other goes to history.
+    /// The most recently changed value becomes current; the other is kept
+    /// (password history / appended notes).
     Newest,
-    /// The existing (first-seen) password stays current; the other goes to history.
+    /// The existing (first-seen) value stays current; the other is kept.
     PreferExisting,
-    /// Do not merge entries whose passwords differ; keep both.
+    /// Do not merge items whose passwords or note texts differ; keep both.
     KeepBoth,
 }
 
@@ -41,6 +51,14 @@ impl ConflictPolicy {
             "keep-both" | "both" | "separate" => ConflictPolicy::KeepBoth,
             _ => anyhow::bail!("unknown conflict policy '{s}' (use newest, existing or keep-both)"),
         })
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ConflictPolicy::Newest => "newest",
+            ConflictPolicy::PreferExisting => "existing",
+            ConflictPolicy::KeepBoth => "keep-both",
+        }
     }
 }
 
@@ -71,7 +89,7 @@ pub struct MergeReport {
 impl MergeReport {
     pub fn summary(&self) -> String {
         format!(
-            "{} added, {} duplicates merged, {} merged with password conflict (old password kept in history, tagged 'merge-conflict'), {} kept separate",
+            "{} added, {} duplicates merged, {} merged with a conflict (nothing dropped; tagged 'merge-conflict'), {} kept separate",
             self.added, self.merged_identical, self.merged_conflicts, self.kept_separate
         )
     }
@@ -90,16 +108,54 @@ fn fingerprint(e: &Entry) -> String {
     crate::util::hex(&h.finalize())
 }
 
-/// Identity key used to decide whether two entries describe the same account.
+fn lower(s: &str) -> String {
+    s.trim().to_lowercase()
+}
+
+/// Identity key used to decide whether two entries describe the same thing.
 pub fn identity_key(e: &Entry, loose: bool) -> String {
-    let login = e.login_name().trim().to_lowercase();
-    if e.kind == EntryKind::Note && e.password.is_empty() {
-        return format!("note|{}", e.title.trim().to_lowercase());
+    let title = lower(&e.title);
+    match e.kind {
+        EntryKind::Note if e.password.is_empty() && !title.is_empty() => return format!("note|{title}"),
+        EntryKind::Card => {
+            if let Some(c) = &e.card {
+                let digits: String = c.number.chars().filter(|c| c.is_ascii_digit()).collect();
+                if digits.len() >= 8 {
+                    return format!("card|{digits}");
+                }
+            }
+        }
+        EntryKind::Identity => {
+            if let Some(i) = &e.identity {
+                let name = lower(&i.full_name());
+                if !name.is_empty() {
+                    return format!("identity|{name}|{}", lower(&i.email));
+                }
+            }
+        }
+        EntryKind::SshKey => {
+            if let Some(k) = &e.ssh_key {
+                let id = if !k.fingerprint.trim().is_empty() { k.fingerprint.trim() } else { k.public_key.trim() };
+                if !id.is_empty() {
+                    return format!("ssh|{id}");
+                }
+            }
+        }
+        _ => {}
     }
-    let host = e.primary_url().and_then(|u| if loose { site_of(u) } else { host_of(u) });
+    let login = lower(e.login_name());
+    let host = e
+        .primary_url()
+        .and_then(|u| if loose { site_of(u) } else { host_of(u) })
+        .or_else(|| e.passkeys.iter().map(|p| p.rp_id.trim().to_lowercase()).find(|r| !r.is_empty()));
+    let kind = match e.kind {
+        // Logins and "other" items with credentials match each other.
+        EntryKind::Other | EntryKind::Login => "login",
+        k => k.as_str(),
+    };
     match host {
-        Some(h) => format!("{}|host:{}|{}", e.kind.as_str(), h, login),
-        None if !e.title.trim().is_empty() => format!("{}|title:{}|{}", e.kind.as_str(), e.title.trim().to_lowercase(), login),
+        Some(h) => format!("{kind}|host:{h}|{login}"),
+        None if !title.is_empty() => format!("{kind}|title:{title}|{login}"),
         None => format!("exact|{}", fingerprint(e)),
     }
 }
@@ -115,19 +171,68 @@ fn add_alt(primary: &mut Entry, name: &str, value: &str, hidden: bool) {
     }
 }
 
+/// Merge one string attribute: fill if empty, otherwise keep a differing
+/// value as an "Alternate <label>" field.
+fn merge_str(primary: &mut String, other: &str, alt: &mut Vec<(String, String, bool)>, label: &str, secret: bool) {
+    if other.trim().is_empty() || primary.trim() == other.trim() {
+        return;
+    }
+    if primary.trim().is_empty() {
+        *primary = other.to_string();
+    } else {
+        alt.push((format!("Alternate {label}"), other.to_string(), secret));
+    }
+}
+
+fn merge_structured(primary: &mut Entry, other: &Entry) {
+    let mut alt: Vec<(String, String, bool)> = Vec::new();
+    if let Some(oc) = &other.card {
+        let pc = primary.card_mut();
+        merge_str(&mut pc.holder, &oc.holder, &mut alt, "cardholder", false);
+        merge_str(&mut pc.brand, &oc.brand, &mut alt, "card brand", false);
+        merge_str(&mut pc.number, &oc.number, &mut alt, "card number", true);
+        merge_str(&mut pc.exp_month, &oc.exp_month, &mut alt, "expiry month", false);
+        merge_str(&mut pc.exp_year, &oc.exp_year, &mut alt, "expiry year", false);
+        merge_str(&mut pc.code, &oc.code, &mut alt, "security code", true);
+        merge_str(&mut pc.pin, &oc.pin, &mut alt, "card PIN", true);
+    }
+    if let Some(oi) = &other.identity {
+        let pi = primary.identity_mut();
+        macro_rules! m {
+            ($($f:ident : $l:expr, $sec:expr);* $(;)?) => {$( merge_str(&mut pi.$f, &oi.$f, &mut alt, $l, $sec); )*};
+        }
+        m!(title: "name title", false; first_name: "first name", false; middle_name: "middle name", false;
+           last_name: "last name", false; company: "company", false; job_title: "job title", false;
+           email: "identity email", false; phone: "phone", false; address1: "address", false;
+           address2: "address 2", false; address3: "address 3", false; city: "city", false;
+           state: "state", false; postal_code: "postal code", false; country: "country", false;
+           ssn: "SSN", true; passport_number: "passport number", true; license_number: "license number", true;
+           username: "identity username", false; birth_date: "birth date", false; website: "website", false);
+    }
+    if let Some(os) = &other.ssh_key {
+        let ps = primary.ssh_mut();
+        merge_str(&mut ps.private_key, &os.private_key, &mut alt, "SSH private key", true);
+        merge_str(&mut ps.public_key, &os.public_key, &mut alt, "SSH public key", false);
+        merge_str(&mut ps.fingerprint, &os.fingerprint, &mut alt, "SSH fingerprint", false);
+    }
+    for (n, v, h) in alt {
+        add_alt(primary, &n, &v, h);
+    }
+}
+
 /// Merge `other` into `primary` without losing information.
-/// Returns true if the passwords conflicted.
+/// Returns true if a password or note text conflicted.
 pub fn merge_pair(primary: &mut Entry, other: &Entry, policy: ConflictPolicy) -> bool {
     let mut conflict = false;
+    let p_time = primary.password_changed.or(primary.modified);
+    let o_time = other.password_changed.or(other.modified);
+    let other_newer = matches!((p_time, o_time), (Some(p), Some(o)) if o > p) || (p_time.is_none() && o_time.is_some());
     // Password.
     if primary.password.is_empty() {
         primary.password = other.password.clone();
         primary.password_changed = other.password_changed.or(primary.password_changed);
     } else if !other.password.is_empty() && other.password != primary.password {
         conflict = true;
-        let p_time = primary.password_changed.or(primary.modified);
-        let o_time = other.password_changed.or(other.modified);
-        let other_newer = matches!((p_time, o_time), (Some(p), Some(o)) if o > p) || (p_time.is_none() && o_time.is_some());
         if policy == ConflictPolicy::Newest && other_newer {
             let old = std::mem::replace(&mut primary.password, other.password.clone());
             primary.add_history(&old, o_time);
@@ -135,7 +240,6 @@ pub fn merge_pair(primary: &mut Entry, other: &Entry, policy: ConflictPolicy) ->
         } else {
             primary.add_history(&other.password, p_time);
         }
-        primary.add_tag(CONFLICT_TAG);
     }
     for h in &other.password_history {
         primary.add_history(&h.password, h.retired);
@@ -145,13 +249,18 @@ pub fn merge_pair(primary: &mut Entry, other: &Entry, policy: ConflictPolicy) ->
         primary.title = other.title.clone();
     } else if !other.title.trim().is_empty()
         && !other.title.trim().eq_ignore_ascii_case(primary.title.trim())
-        && !primary.urls.iter().chain(other.urls.iter()).any(|u| host_of(u).is_some_and(|h| h.eq_ignore_ascii_case(other.title.trim())))
+        && !primary
+            .urls
+            .iter()
+            .chain(other.urls.iter())
+            .any(|u| host_of(u).is_some_and(|h| h.eq_ignore_ascii_case(other.title.trim())))
     {
         add_alt(primary, "Alternate title", &other.title, false);
     }
     if primary.username.trim().is_empty() {
         primary.username = other.username.clone();
-    } else if !other.username.trim().is_empty() && !other.username.trim().eq_ignore_ascii_case(primary.username.trim()) {
+    } else if !other.username.trim().is_empty() && !other.username.trim().eq_ignore_ascii_case(primary.username.trim())
+    {
         add_alt(primary, "Alternate username", &other.username, false);
     }
     if primary.email.trim().is_empty() {
@@ -173,11 +282,28 @@ pub fn merge_pair(primary: &mut Entry, other: &Entry, policy: ConflictPolicy) ->
         primary.kind = other.kind;
     }
     // Notes.
-    if other.notes.trim().contains(primary.notes.trim()) {
-        primary.notes = other.notes.clone();
-    } else {
-        append_paragraph(&mut primary.notes, &other.notes);
+    let (pn, on) = (primary.notes.trim().to_string(), other.notes.trim().to_string());
+    if !on.is_empty() && pn != on {
+        if on.contains(&pn) {
+            primary.notes = other.notes.clone();
+        } else if !pn.contains(&on) {
+            let src = other.sources.last().cloned().unwrap_or_else(|| "another copy".into());
+            let when = other.modified.map(crate::util::fmt_date).unwrap_or_default();
+            let block = format!("--- merged from {src} {when} ---\n{}", other.notes.trim());
+            if policy == ConflictPolicy::Newest && other_newer && primary.kind == EntryKind::Note {
+                // Newer text first for notes.
+                let old = std::mem::take(&mut primary.notes);
+                primary.notes = other.notes.trim().to_string();
+                append_paragraph(&mut primary.notes, &format!("--- earlier version ---\n{}", old.trim()));
+            } else {
+                append_paragraph(&mut primary.notes, &block);
+            }
+            if primary.kind == EntryKind::Note {
+                conflict = true;
+            }
+        }
     }
+    merge_structured(primary, other);
     // Collections.
     for u in &other.urls {
         primary.add_url(u);
@@ -188,18 +314,28 @@ pub fn merge_pair(primary: &mut Entry, other: &Entry, policy: ConflictPolicy) ->
     for f in &other.fields {
         primary.add_field(f.clone());
     }
+    for p in &other.passkeys {
+        primary.add_passkey(p.clone());
+    }
     for s in &other.sources {
         primary.add_source(s);
     }
     // Flags and times.
     primary.favorite |= other.favorite;
+    primary.reprompt |= other.reprompt;
     primary.archived &= other.archived;
+    if !other.is_trashed() {
+        primary.deleted = None;
+    }
     primary.created = match (primary.created, other.created) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     };
     primary.modified = primary.modified.max(other.modified);
     primary.last_used = primary.last_used.max(other.last_used);
+    if conflict {
+        primary.add_tag(CONFLICT_TAG);
+    }
     conflict
 }
 
@@ -208,13 +344,33 @@ pub fn merge_into(base: &mut Vec<Entry>, incoming: Vec<Entry>, opts: MergeOption
     let mut report = MergeReport::default();
     let mut index: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, e) in base.iter().enumerate() {
-        index.entry(identity_key(e, opts.loose)).or_default().push(i);
+        if !e.is_trashed() {
+            index.entry(identity_key(e, opts.loose)).or_default().push(i);
+        }
     }
+    let label = |e: &Entry| {
+        format!(
+            "'{}'{}",
+            crate::util::sanitize_for_terminal(&e.label()),
+            if e.login_name().is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", crate::util::sanitize_for_terminal(e.login_name()))
+            }
+        )
+    };
     for inc in incoming {
+        if inc.is_trashed() {
+            // Trashed items are carried over as-is, never merged into live ones.
+            base.push(inc);
+            report.added += 1;
+            continue;
+        }
         let key = identity_key(&inc, opts.loose);
         let candidates = index.get(&key).cloned().unwrap_or_default();
         let is_note = key.starts_with("note|");
-        // 1. Same password (or one side empty): a true duplicate.
+        // 1. True duplicate: same password (or one side empty) and, for
+        //    notes, compatible text.
         let same = candidates.iter().copied().find(|&i| {
             let b = &base[i];
             let pw_ok = b.password == inc.password || b.password.is_empty() || inc.password.is_empty();
@@ -225,16 +381,16 @@ pub fn merge_into(base: &mut Vec<Entry>, incoming: Vec<Entry>, opts: MergeOption
             report.merged_identical += 1;
             continue;
         }
-        // 2. Same account, different password.
-        let conflict_target = if is_note { None } else { candidates.first().copied() };
-        match (conflict_target, opts.policy) {
+        // 2. Same account / note, conflicting password or text.
+        match (candidates.first().copied(), opts.policy) {
             (Some(i), ConflictPolicy::Newest | ConflictPolicy::PreferExisting) => {
                 merge_pair(&mut base[i], &inc, opts.policy);
                 report.merged_conflicts += 1;
                 report.details.push(format!(
-                    "password conflict merged: '{}' ({})",
-                    crate::util::sanitize_for_terminal(&base[i].label()),
-                    crate::util::sanitize_for_terminal(base[i].login_name())
+                    "{} merged: {} {}",
+                    if is_note { "note text conflict" } else { "password conflict" },
+                    label(&base[i]),
+                    if is_note { "(both texts kept)" } else { "(other password kept in history)" }
                 ));
             }
             (Some(i), ConflictPolicy::KeepBoth) => {
@@ -243,9 +399,9 @@ pub fn merge_into(base: &mut Vec<Entry>, incoming: Vec<Entry>, opts: MergeOption
                 base[i].add_tag(POSSIBLE_DUP_TAG);
                 report.kept_separate += 1;
                 report.details.push(format!(
-                    "kept both versions of '{}' ({}) because the passwords differ",
-                    crate::util::sanitize_for_terminal(&inc.label()),
-                    crate::util::sanitize_for_terminal(inc.login_name())
+                    "kept both versions of {} because the {} differ",
+                    label(&inc),
+                    if is_note { "note texts" } else { "passwords" }
                 ));
                 index.entry(key).or_default().push(base.len());
                 base.push(inc);
@@ -260,11 +416,43 @@ pub fn merge_into(base: &mut Vec<Entry>, incoming: Vec<Entry>, opts: MergeOption
     report
 }
 
-/// De-duplicate a list of entries in place.
+/// De-duplicate a list of entries.
 pub fn dedupe(entries: Vec<Entry>, opts: MergeOptions) -> (Vec<Entry>, MergeReport) {
     let mut base = Vec::with_capacity(entries.len());
     let report = merge_into(&mut base, entries, opts);
     (base, report)
+}
+
+/// Explicitly merge several entries chosen by the user into the first one,
+/// regardless of whether they "match". The others are removed. Returns
+/// whether any conflict occurred.
+pub fn merge_selected(entries: &mut Vec<Entry>, ids: &[String], policy: ConflictPolicy) -> anyhow::Result<bool> {
+    anyhow::ensure!(ids.len() >= 2, "select at least two items to merge");
+    let primary_idx = entries.iter().position(|e| e.id == ids[0]).ok_or_else(|| anyhow::anyhow!("item not found"))?;
+    let mut others = Vec::new();
+    for id in &ids[1..] {
+        let e = entries.iter().find(|e| &e.id == id).ok_or_else(|| anyhow::anyhow!("item not found"))?;
+        others.push(e.clone());
+    }
+    let mut conflict = false;
+    for o in &others {
+        conflict |= merge_pair(&mut entries[primary_idx], o, policy);
+    }
+    entries[primary_idx].modified = Some(crate::util::now());
+    let drop: Vec<&String> = ids[1..].iter().collect();
+    entries.retain(|e| !drop.contains(&&e.id));
+    Ok(conflict)
+}
+
+/// Groups of live entries that `dedupe` would merge (for previews).
+pub fn duplicate_groups(entries: &[Entry], loose: bool) -> Vec<Vec<usize>> {
+    let mut m: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, e) in entries.iter().enumerate().filter(|(_, e)| !e.is_trashed()) {
+        m.entry(identity_key(e, loose)).or_default().push(i);
+    }
+    let mut g: Vec<Vec<usize>> = m.into_values().filter(|v| v.len() > 1).collect();
+    g.sort();
+    g
 }
 
 #[cfg(test)]
@@ -286,7 +474,10 @@ mod tests {
         for e in inputs {
             for s in [&e.password, &e.notes, &e.totp, &e.email, &e.title, &e.folder] {
                 if !s.is_empty() {
-                    assert!(dump.contains(&serde_json::to_string(s).unwrap().trim_matches('"').to_string()), "lost {s:?}");
+                    assert!(
+                        dump.contains(&serde_json::to_string(s).unwrap().trim_matches('"').to_string()),
+                        "lost {s:?}"
+                    );
                 }
             }
             for u in &e.urls {
@@ -384,7 +575,14 @@ mod tests {
         a.notes = "ssid: home".into();
         let mut b = a.clone();
         b.notes = "totally different".into();
-        let (out, _) = dedupe(vec![a.clone(), b], MergeOptions::default());
+        // Conflicting text: merged with both texts kept and flagged...
+        let (out, rep) = dedupe(vec![a.clone(), b.clone()], MergeOptions::default());
+        assert_eq!(out.len(), 1);
+        assert!(out[0].notes.contains("ssid: home") && out[0].notes.contains("totally different"));
+        assert!(out[0].tags.iter().any(|t| t == CONFLICT_TAG));
+        assert_eq!(rep.merged_conflicts, 1);
+        // ...or kept apart with keep-both.
+        let (out, _) = dedupe(vec![a.clone(), b], MergeOptions { policy: ConflictPolicy::KeepBoth, loose: false });
         assert_eq!(out.len(), 2);
         let mut c = a.clone();
         c.notes = "ssid: home\npass: x".into();
@@ -402,5 +600,65 @@ mod tests {
         b.add_history("b", Some(1));
         let (out, _) = dedupe(vec![a, b], MergeOptions::default());
         assert_eq!(out[0].password_history.len(), 2);
+    }
+
+    #[test]
+    fn cards_merge_field_by_field() {
+        let mut a = Entry::new_kind(EntryKind::Card);
+        a.title = "Visa".into();
+        a.card_mut().number = "4111 1111 1111 1111".into();
+        a.card_mut().code = "123".into();
+        let mut b = Entry::new_kind(EntryKind::Card);
+        b.title = "My Visa".into();
+        b.card_mut().number = "4111111111111111".into();
+        b.card_mut().code = "999".into();
+        b.card_mut().holder = "Ada".into();
+        let (out, _) = dedupe(vec![a, b], MergeOptions::default());
+        assert_eq!(out.len(), 1);
+        let c = out[0].card.as_ref().unwrap();
+        assert_eq!((c.code.as_str(), c.holder.as_str()), ("123", "Ada"));
+        let alt = out[0].fields.iter().find(|f| f.name == "Alternate security code").unwrap();
+        assert_eq!(alt.value, "999");
+        assert!(alt.hidden);
+    }
+
+    #[test]
+    fn passkey_only_logins_merge() {
+        let mut a = Entry::new();
+        a.title = "Example".into();
+        a.username = "alice".into();
+        let mut pk = crate::model::Passkey::default();
+        pk.credential_id = "cred1".into();
+        pk.rp_id = "example.com".into();
+        a.add_passkey(pk);
+        let b = login("Example", "https://example.com/login", "alice", "pw");
+        let (out, _) = dedupe(vec![a, b], MergeOptions::default());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].passkeys.len(), 1);
+        assert_eq!(out[0].password, "pw");
+    }
+
+    #[test]
+    fn trashed_not_merge_target() {
+        let mut a = login("Ex", "https://example.com", "alice", "pw");
+        a.deleted = Some(1);
+        let b = login("Ex", "https://example.com", "alice", "pw");
+        let mut base = vec![a];
+        let rep = merge_into(&mut base, vec![b], MergeOptions::default());
+        assert_eq!(base.len(), 2);
+        assert_eq!(rep.added, 1);
+    }
+
+    #[test]
+    fn manual_merge() {
+        let a = login("A", "https://a.com", "x", "1");
+        let b = login("B", "https://b.com", "y", "2");
+        let ids = vec![a.id.clone(), b.id.clone()];
+        let mut v = vec![a, b];
+        assert!(merge_selected(&mut v, &ids, ConflictPolicy::PreferExisting).unwrap());
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].password, "1");
+        assert_eq!(v[0].urls.len(), 2);
+        assert!(v[0].password_history.iter().any(|h| h.password == "2"));
     }
 }

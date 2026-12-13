@@ -23,10 +23,10 @@ pub fn parse_url_lenient(u: &str) -> Option<url::Url> {
     if u.is_empty() {
         return None;
     }
-    if let Ok(p) = url::Url::parse(u) {
-        if p.host_str().is_some() || p.scheme() == "android" || p.scheme() == "androidapp" {
-            return Some(p);
-        }
+    if let Ok(p) = url::Url::parse(u)
+        && (p.host_str().is_some() || p.scheme() == "android" || p.scheme() == "androidapp")
+    {
+        return Some(p);
     }
     if !u.contains("://") && !u.contains(' ') && u.contains('.') {
         return url::Url::parse(&format!("https://{u}")).ok();
@@ -96,10 +96,11 @@ pub fn parse_time(s: &str) -> Option<i64> {
             n / 1_000_000
         });
     }
-    if let Ok(f) = s.parse::<f64>() {
-        if f.is_finite() && f > 0.0 {
-            return parse_time(&format!("{}", f as i64));
-        }
+    if let Ok(f) = s.parse::<f64>()
+        && f.is_finite()
+        && f > 0.0
+    {
+        return parse_time(&format!("{}", f as i64));
     }
     use time::format_description::well_known::{Iso8601, Rfc3339};
     if let Ok(t) = time::OffsetDateTime::parse(s, &Rfc3339) {
@@ -133,9 +134,7 @@ pub fn fmt_time(t: i64) -> String {
 
 /// Format Unix seconds as a date only.
 pub fn fmt_date(t: i64) -> String {
-    time::OffsetDateTime::from_unix_timestamp(t)
-        .map(|d| d.date().to_string())
-        .unwrap_or_else(|_| t.to_string())
+    time::OffsetDateTime::from_unix_timestamp(t).map(|d| d.date().to_string()).unwrap_or_else(|_| t.to_string())
 }
 
 /// Parse a boolean-ish value from exports ("1", "true", "yes", "TRUE"...).
@@ -194,9 +193,7 @@ pub fn mask(s: &str) -> String {
 /// Strip terminal control characters from untrusted text before printing it,
 /// so a malicious export cannot inject escape sequences into the terminal.
 pub fn sanitize_for_terminal(s: &str) -> String {
-    s.chars()
-        .map(|c| if c.is_control() && c != '\n' && c != '\t' { '\u{FFFD}' } else { c })
-        .collect()
+    s.chars().map(|c| if c.is_control() && c != '\n' && c != '\t' { '\u{FFFD}' } else { c }).collect()
 }
 
 #[cfg(test)]

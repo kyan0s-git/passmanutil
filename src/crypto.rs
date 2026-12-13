@@ -92,27 +92,16 @@ impl KdfParams {
             && (1..=MAX_T_COST).contains(&self.t_cost)
             && (1..=MAX_P_COST).contains(&self.p_cost)
             && self.m_cost_kib >= 8 * self.p_cost;
-        if ok {
-            Ok(())
-        } else {
-            Err(VaultError::BadParams { m: self.m_cost_kib, t: self.t_cost, p: self.p_cost })
-        }
+        if ok { Ok(()) } else { Err(VaultError::BadParams { m: self.m_cost_kib, t: self.t_cost, p: self.p_cost }) }
     }
 }
 
-fn derive_key(
-    password: &[u8],
-    salt: &[u8],
-    p: &KdfParams,
-) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+fn derive_key(password: &[u8], salt: &[u8], p: &KdfParams) -> Result<Zeroizing<[u8; 32]>, VaultError> {
     p.validate()?;
-    let params = Params::new(p.m_cost_kib, p.t_cost, p.p_cost, Some(32))
-        .map_err(|e| VaultError::Kdf(e.to_string()))?;
+    let params = Params::new(p.m_cost_kib, p.t_cost, p.p_cost, Some(32)).map_err(|e| VaultError::Kdf(e.to_string()))?;
     let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     let mut key = Zeroizing::new([0u8; 32]);
-    argon
-        .hash_password_into(password, salt, key.as_mut())
-        .map_err(|e| VaultError::Kdf(e.to_string()))?;
+    argon.hash_password_into(password, salt, key.as_mut()).map_err(|e| VaultError::Kdf(e.to_string()))?;
     Ok(key)
 }
 
@@ -145,9 +134,7 @@ pub fn seal_bytes(plaintext: &[u8], password: &str, p: &KdfParams) -> Result<Vec
     let header = build_header(p, &salt, &nonce);
     let cipher = XChaCha20Poly1305::new_from_slice(key.as_ref()).map_err(|_| VaultError::Encrypt)?;
     let xnonce = XNonce::from(nonce);
-    let ct = cipher
-        .encrypt(&xnonce, Payload { msg: plaintext, aad: &header })
-        .map_err(|_| VaultError::Encrypt)?;
+    let ct = cipher.encrypt(&xnonce, Payload { msg: plaintext, aad: &header }).map_err(|_| VaultError::Encrypt)?;
     let mut out = header;
     out.extend_from_slice(&ct);
     Ok(out)
@@ -203,7 +190,12 @@ pub fn seal_vault(vault: &Vault, password: &str, p: &KdfParams) -> Result<Vec<u8
 /// Decrypt and deserialize a vault.
 pub fn open_vault(data: &[u8], password: &str) -> Result<Vault, VaultError> {
     let pt = open_bytes(data, password)?;
-    let v: Vault = serde_json::from_slice(&pt).map_err(|e| VaultError::Payload(e.to_string()))?;
+    parse_vault_json(&pt)
+}
+
+/// Parse decrypted vault JSON, rejecting future format versions.
+pub fn parse_vault_json(pt: &[u8]) -> Result<Vault, VaultError> {
+    let v: Vault = serde_json::from_slice(pt).map_err(|e| VaultError::Payload(e.to_string()))?;
     if v.format_version > crate::model::VAULT_FORMAT_VERSION {
         return Err(VaultError::Payload(format!(
             "vault data format {} is newer than this program supports ({})",
@@ -212,6 +204,118 @@ pub fn open_vault(data: &[u8], password: &str) -> Result<Vault, VaultError> {
         )));
     }
     Ok(v)
+}
+
+/// A derived vault key held for the duration of an unlocked session.
+///
+/// Saving re-uses the key and salt but always draws a fresh random 192-bit
+/// nonce, which XChaCha20-Poly1305 is designed for. Changing the master
+/// password (or KDF parameters) creates a new `VaultKey` with a new salt.
+pub struct VaultKey {
+    key: Zeroizing<[u8; 32]>,
+    salt: [u8; SALT_LEN],
+    params: KdfParams,
+}
+
+struct Header {
+    params: KdfParams,
+    salt: [u8; SALT_LEN],
+    nonce: [u8; NONCE_LEN],
+}
+
+fn parse_header(data: &[u8]) -> Result<Header, VaultError> {
+    if !is_vault(data) {
+        return Err(VaultError::NotAVault);
+    }
+    if data.len() < HEADER_LEN + TAG_LEN {
+        return Err(VaultError::Truncated);
+    }
+    if data[8] != CONTAINER_VERSION {
+        return Err(VaultError::UnsupportedVersion(data[8]));
+    }
+    if data[9] != KDF_ARGON2ID {
+        return Err(VaultError::UnsupportedKdf(data[9]));
+    }
+    let rd = |o: usize| u32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]);
+    let params = KdfParams { m_cost_kib: rd(10), t_cost: rd(14), p_cost: rd(18) };
+    params.validate()?;
+    let mut salt = [0u8; SALT_LEN];
+    salt.copy_from_slice(&data[22..22 + SALT_LEN]);
+    let mut nonce = [0u8; NONCE_LEN];
+    nonce.copy_from_slice(&data[54..54 + NONCE_LEN]);
+    Ok(Header { params, salt, nonce })
+}
+
+impl VaultKey {
+    /// Derive a key for a brand-new vault (random salt).
+    pub fn create(password: &str, params: KdfParams) -> Result<Self, VaultError> {
+        let mut salt = [0u8; SALT_LEN];
+        crate::rng::fill(&mut salt);
+        let key = derive_key(password.as_bytes(), &salt, &params)?;
+        Ok(VaultKey { key, salt, params })
+    }
+
+    /// Derive the key for an existing container and decrypt it.
+    pub fn unlock(data: &[u8], password: &str) -> Result<(Self, Zeroizing<Vec<u8>>), VaultError> {
+        let header = parse_header(data)?;
+        let key = derive_key(password.as_bytes(), &header.salt, &header.params)?;
+        let vk = VaultKey { key, salt: header.salt, params: header.params };
+        let pt = vk.open(data)?;
+        Ok((vk, pt))
+    }
+
+    pub fn params(&self) -> KdfParams {
+        self.params
+    }
+
+    /// Encrypt plaintext with this key and a fresh random nonce.
+    pub fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, VaultError> {
+        let mut nonce = [0u8; NONCE_LEN];
+        crate::rng::fill(&mut nonce);
+        let header = build_header(&self.params, &self.salt, &nonce);
+        let cipher = XChaCha20Poly1305::new_from_slice(self.key.as_ref()).map_err(|_| VaultError::Encrypt)?;
+        let ct = cipher
+            .encrypt(&XNonce::from(nonce), Payload { msg: plaintext, aad: &header })
+            .map_err(|_| VaultError::Encrypt)?;
+        let mut out = header;
+        out.extend_from_slice(&ct);
+        Ok(out)
+    }
+
+    /// Decrypt a container produced with this key.
+    pub fn open(&self, data: &[u8]) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+        let h = parse_header(data)?;
+        if h.salt != self.salt || h.params != self.params {
+            return Err(VaultError::Decrypt);
+        }
+        let cipher = XChaCha20Poly1305::new_from_slice(self.key.as_ref()).map_err(|_| VaultError::Decrypt)?;
+        let pt = cipher
+            .decrypt(&XNonce::from(h.nonce), Payload { msg: &data[HEADER_LEN..], aad: &data[..HEADER_LEN] })
+            .map_err(|_| VaultError::Decrypt)?;
+        Ok(Zeroizing::new(pt))
+    }
+
+    /// Check (in constant time) that `password` derives this same key. Used
+    /// to re-prompt before revealing protected entries.
+    pub fn verify_password(&self, password: &str) -> bool {
+        match derive_key(password.as_bytes(), &self.salt, &self.params) {
+            Ok(k) => {
+                let mut diff = 0u8;
+                for (a, b) in k.iter().zip(self.key.iter()) {
+                    diff |= a ^ b;
+                }
+                diff == 0
+            }
+            Err(_) => false,
+        }
+    }
+
+    pub fn seal_vault(&self, vault: &Vault) -> Result<Vec<u8>, VaultError> {
+        let mut json = serde_json::to_vec(vault).map_err(|e| VaultError::Payload(e.to_string()))?;
+        let r = self.seal(&json);
+        json.zeroize();
+        r
+    }
 }
 
 #[cfg(test)]
@@ -267,6 +371,25 @@ mod tests {
     fn truncated_and_garbage() {
         assert!(matches!(open_vault(b"hello", "pw"), Err(VaultError::NotAVault)));
         assert!(matches!(open_vault(b"PMUVAULT\x01", "pw"), Err(VaultError::Truncated)));
+    }
+
+    #[test]
+    fn session_key() {
+        let v = sample();
+        let k = VaultKey::create("pw", KdfParams::testing()).unwrap();
+        let a = k.seal_vault(&v).unwrap();
+        let b = k.seal_vault(&v).unwrap();
+        assert_ne!(a[54..78], b[54..78], "fresh nonce per save");
+        assert_eq!(a[22..54], b[22..54], "same salt within a session");
+        let (k2, pt) = VaultKey::unlock(&a, "pw").unwrap();
+        assert_eq!(parse_vault_json(&pt).unwrap().entries[0].password, "hunter2");
+        assert!(k2.verify_password("pw"));
+        assert!(!k2.verify_password("nope"));
+        assert!(VaultKey::unlock(&a, "nope").is_err());
+        assert!(open_vault(&a, "pw").is_ok());
+        // A container from another key is rejected by `open`.
+        let other = VaultKey::create("pw", KdfParams::testing()).unwrap().seal_vault(&v).unwrap();
+        assert!(k.open(&other).is_err());
     }
 
     #[test]
