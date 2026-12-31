@@ -16,6 +16,17 @@ It never opens a network connection.
 
 ## Building
 
+### Install and upgrade
+
+| | Mac and Linux | Windows |
+| --- | --- | --- |
+| Install | `sh setup.sh` | `powershell -ExecutionPolicy Bypass -File setup.ps1` |
+| Upgrade | `sh upgrade.sh` | `powershell -ExecutionPolicy Bypass -File upgrade.ps1` |
+
+Run these in a clone of this repository. Setup builds passmanutil, opens a test vault with it, installs it for your user account and then deletes the build files and everything it downloaded, Rust included if you did not have it. Your vaults are not touched. Upgrading does nothing when there is nothing new; `--check` (`-Check`) only looks.
+
+### Build only
+
 You need `git` and Rust 1.88 or newer ([rustup.rs](https://rustup.rs); `rustup update` upgrades an older install). The scripts fetch the latest source, run the tests and build a release binary into `./bin`.
 
 **Linux / macOS**
